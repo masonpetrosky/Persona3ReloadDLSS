@@ -168,6 +168,8 @@ struct Config {
   // Shadows from the game's ray tracing instead of its shadow maps: r.RayTracing.Shadows held at 1 (the game keeps
   // its ray tracing on but this at 0).
   std::atomic<bool> rt_shadows{false};
+  // The same for translucency (r.RayTracing.Translucency held at 1; the game's -1 leaves it to the post process).
+  std::atomic<bool> rt_translucency{false};
   // Development: frame and shader dumps for offline analysis (DevDump below), read at load.
   bool dev_dumps = false;
 };
@@ -232,17 +234,24 @@ struct EngineVariable {
   uint64_t game_writes = 0;         // how often the game wrote it (while overridden: how often it fought the override)
   std::string detail;               // how it was found, readable once g_nvidia_ready
 
-  void Found(T* v) {
-    game[0] = written[0] = v[0];
-    game[1] = written[1] = v[1];
+  int copies = 2;  // 1 for a variable registered by reference: the one value the engine reads
+
+  void Found(T* v, int n = 2) {
+    copies = n;
+    for (int i = 0; i < copies; ++i) game[i] = written[i] = v[i];
     values = v;
+  }
+  T Game() const { return game[copies - 1]; }  // the game's value (the render thread's copy)
+  T Value() const {
+    T* const v = values.load();
+    return v != nullptr ? v[copies - 1] : T{};
   }
   // `want` while `ours`, the game's values otherwise. True when the game changed its values since the last call.
   bool Apply(bool ours, T want) {
     T* const v = values.load();
     if (v == nullptr) return false;
     bool changed = false;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < copies; ++i) {
       if (v[i] != written[i]) {  // the game wrote it
         changed = changed || v[i] != game[i];
         game[i] = v[i];
@@ -256,10 +265,8 @@ struct EngineVariable {
     return changed;
   }
   void Restore() {
-    if (T* const v = values.exchange(nullptr)) {
-      v[0] = game[0];
-      v[1] = game[1];
-    }
+    if (T* const v = values.exchange(nullptr))
+      for (int i = 0; i < copies; ++i) v[i] = game[i];
   }
 };
 EngineVariable<float> g_max_fps;       // t.MaxFPS: the engine's frame rate limit, 0 for none
@@ -281,7 +288,8 @@ constexpr const wchar_t* kRtVariables[kRtCount] = {L"r.RayTracing.Reflections", 
 constexpr const char* kRtLabels[kRtCount] = {"RT reflections", "RT ambient occlusion", "RT shadows",
                                              "RT global illumination", "RT translucency"};
 constexpr const char* kRtKeys[kRtCount] = {"refl", "ao", "shadows", "gi", "transl"};
-constexpr int kRtShadows = 2;  // r.RayTracing.Shadows, also the RayTracedShadows setting
+constexpr int kRtShadows = 2;       // r.RayTracing.Shadows, also the RayTracedShadows setting
+constexpr int kRtTranslucency = 4;  // r.RayTracing.Translucency, also the RayTracedTranslucency setting
 EngineVariable<int32_t> g_rt_vars[kRtCount];
 std::atomic<int> g_rt_modes[kRtCount] = {-1, -1, -1, -1, -1};
 std::atomic<uint32_t> g_rt_rays_now{0}, g_rt_builds_now{0}, g_rt_top_now{0};
@@ -395,6 +403,7 @@ void LoadConfig() {
   g_config.dev_dumps = ReadInt(L"DevDumps", 0) != 0;
   g_config.ssao_blue_noise = ReadInt(L"SsaoBlueNoise", 1) != 0;
   g_config.rt_shadows = ReadInt(L"RayTracedShadows", 0) != 0;
+  g_config.rt_translucency = ReadInt(L"RayTracedTranslucency", 0) != 0;
   g_config.game_exposure = ReadInt(L"GameExposure", 1) != 0;
   g_config.motion_mode = std::clamp(ReadInt(L"MotionVectors", 0), 0, 2);
 }
@@ -413,6 +422,7 @@ void SaveConfig() {
   WriteInt(L"MotionVectors", g_config.motion_mode);
   WriteInt(L"SsaoBlueNoise", g_config.ssao_blue_noise);
   WriteInt(L"RayTracedShadows", g_config.rt_shadows);
+  WriteInt(L"RayTracedTranslucency", g_config.rt_translucency);
   for (const wchar_t* const test_key : {L"SsaoNoise", L"SsaoNoiseFix"})  // test builds' keys
     WritePrivateProfileStringW(L"Persona3ReloadDLSS", test_key, nullptr, g_ini_path.c_str());
 }
@@ -2031,9 +2041,19 @@ void StartNvidia(ID3D12Device* device) {
   {
     std::string found;
     for (int i = 0; i < kRtCount; ++i) {
-      int32_t* const v = p3rdlss::FindIntConsoleVariable(kRtVariables[i], &g_rt_vars[i].detail);
-      if (v != nullptr) g_rt_vars[i].Found(v);
-      found += std::string(i ? ", " : "") + kRtKeys[i] + " " + (v != nullptr ? std::to_string(v[1]) : "not found");
+      int32_t* v = p3rdlss::FindIntConsoleVariable(kRtVariables[i], &g_rt_vars[i].detail);
+      int copies = 2;
+      if (v == nullptr) {  // r.RayTracing.Reflections and .AmbientOcclusion are registered by reference
+        std::string ref_detail;
+        v = p3rdlss::FindIntConsoleVariableRef(kRtVariables[i], &ref_detail);
+        if (v != nullptr)
+          copies = 1, g_rt_vars[i].detail = ref_detail;
+        else
+          g_rt_vars[i].detail += "; " + ref_detail;
+      }
+      if (v != nullptr) g_rt_vars[i].Found(v, copies);
+      found += std::string(i ? ", " : "") + kRtKeys[i] + " " +
+               (v != nullptr ? std::to_string(v[copies - 1]) + (copies == 1 ? " (by reference)" : "") : "not found");
     }
     Log(reshade::log::level::info, "The game's ray tracing variables: " + found + ".");
   }
@@ -2166,6 +2186,7 @@ void ApplyEngineVariables() {
   for (int i = 0; i < kRtCount; ++i) {
     int mode = g_rt_modes[i];  // development: the overlay's or dev\rt.txt's switch, -1 for none
     if (mode < 0 && i == kRtShadows && g_config.rt_shadows) mode = 1;
+    if (mode < 0 && i == kRtTranslucency && g_config.rt_translucency) mode = 1;
     static bool overridden[kRtCount] = {};
     if ((mode >= 0) != overridden[i] && g_rt_vars[i].values.load() != nullptr) {
       overridden[i] = mode >= 0;
@@ -2176,7 +2197,7 @@ void ApplyEngineVariables() {
     }
     if (g_rt_vars[i].Apply(mode >= 0, mode)) {
       char text[120];
-      std::snprintf(text, sizeof(text), "The game set %ls to %d.", kRtVariables[i], g_rt_vars[i].game[1]);
+      std::snprintf(text, sizeof(text), "The game set %ls to %d.", kRtVariables[i], g_rt_vars[i].Game());
       Log(reshade::log::level::info, text);
     }
   }
@@ -2369,6 +2390,16 @@ void OnOverlay(effect_runtime*) {
                         "shadows, the characters' most of all. The game keeps its ray tracing on but these shadows "
                         "off. Costs about 1.5 ms a frame in Paulownia Mall at Performance on an RTX 5070 Ti, more "
                         "at higher render scales. Needs a ray tracing (RTX) card; works with or without DLSS.");
+  bool rt_translucency = g_config.rt_translucency;
+  ImGui::BeginDisabled(g_rt_vars[kRtTranslucency].values.load() == nullptr);
+  if (ImGui::Checkbox("Ray-traced translucency", &rt_translucency)) {
+    g_config.rt_translucency = rt_translucency;
+    SaveConfig();
+  }
+  ImGui::EndDisabled();
+  ImGui::SetItemTooltip("Glass and other see-through surfaces from the game's own ray tracing, with ray traced "
+                        "reflections and refraction, instead of its rasterized translucency. Costs about 0.6 ms a "
+                        "frame in Paulownia Mall at Performance on an RTX 5070 Ti. Needs a ray tracing (RTX) card.");
 
   ImGui::Separator();
   if (ImGui::Checkbox("NVIDIA Reflex low latency", &g_config.reflex)) SaveConfig();
@@ -2450,13 +2481,16 @@ void OnOverlay(effect_runtime*) {
     }
   }
   if (g_config.rt_shadows) {
-    if (const int32_t* const v = g_rt_vars[kRtShadows].values.load())
-      ImGui::Text("Ray-traced shadows: r.RayTracing.Shadows %d (the game's %d), last frame %u ray dispatches", v[1],
-                  g_rt_vars[kRtShadows].game[1], g_rt_rays_last.load());
+    if (g_rt_vars[kRtShadows].values.load() != nullptr)
+      ImGui::Text("Ray-traced shadows: r.RayTracing.Shadows %d (the game's %d), last frame %u ray dispatches",
+                  g_rt_vars[kRtShadows].Value(), g_rt_vars[kRtShadows].Game(), g_rt_rays_last.load());
     else
       ImGui::TextWrapped("Ray-traced shadows: r.RayTracing.Shadows not found (%s)",
                          g_rt_vars[kRtShadows].detail.c_str());
   }
+  if (g_config.rt_translucency && g_rt_vars[kRtTranslucency].values.load() != nullptr)
+    ImGui::Text("Ray-traced translucency: r.RayTracing.Translucency %d (the game's %d)",
+                g_rt_vars[kRtTranslucency].Value(), g_rt_vars[kRtTranslucency].Game());
   if (g_config.dev_dumps) {
     ImGui::Separator();
     bool no_ssao = g_dev_no_ssao.load();
@@ -2479,8 +2513,8 @@ void OnOverlay(effect_runtime*) {
         Log(reshade::log::level::info, std::string("Development: ") + kRtLabels[i] + " " + kRtModes[rt_index] + ".");
       }
       ImGui::SameLine();
-      if (const int32_t* const v = g_rt_vars[i].values.load())
-        ImGui::Text("the game's %d, now %d (the game wrote it %llu times)", g_rt_vars[i].game[1], v[1],
+      if (g_rt_vars[i].values.load() != nullptr)
+        ImGui::Text("the game's %d, now %d (the game wrote it %llu times)", g_rt_vars[i].Game(), g_rt_vars[i].Value(),
                     static_cast<unsigned long long>(g_rt_vars[i].game_writes));
       else
         ImGui::TextWrapped("not found: %s", g_rt_vars[i].detail.c_str());

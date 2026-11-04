@@ -5,6 +5,8 @@
 - Ray-traced shadows (`RayTracedShadows`, off by default): the game keeps Unreal's ray tracing on (its reflections use
   it in places such as Paulownia Mall) but its ray-traced shadows off. On, the shadows come from ray tracing instead of
   shadow maps: sharper and more defined, the characters' most of all, at about 1.5 ms a frame at Performance.
+- Ray-traced translucency (`RayTracedTranslucency`, off by default): glass and other see-through surfaces from the
+  game's ray tracing, at about 0.6 ms a frame.
 
 ## 0.1.1 (2026-11-03)
 

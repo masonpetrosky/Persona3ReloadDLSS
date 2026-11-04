@@ -146,4 +146,34 @@ float* FindFloatConsoleVariable(const wchar_t* name, std::string* detail) {
   return static_cast<float*>(FindConsoleVariableData(name, detail));
 }
 
+// An FAutoConsoleVariableRef<int32> hands the console manager the variable itself: lea r8, [rip+X] a few instructions
+// before the name's load, then RegisterConsoleVariableRef(name, int32&, help, flags), which is the call right after
+// it (call [rax+0x38]: the int32& overload in 4.27's IConsoleManager; TAutoConsoleVariable<int32>'s registration
+// calls [rax+0x18]). The engine reads X directly.
+int32_t* FindIntConsoleVariableRef(const wchar_t* name, std::string* detail) {
+  const std::vector<const uint8_t*> loads = NameLoads(name);
+  if (loads.empty()) {
+    if (detail != nullptr) *detail = "no code loads the name";
+    return nullptr;
+  }
+  for (const uint8_t* load : loads) {
+    if (!Readable(load + 7, 3) || load[7] != 0xFF || load[8] != 0x50 || load[9] != 0x38) continue;
+    for (size_t back = 7; back <= 40; ++back) {
+      const uint8_t* const p = load - back;
+      if (!Readable(p, 7) || p[0] != 0x4C || p[1] != 0x8D || p[2] != 0x05) continue;  // lea r8, [rip+X]
+      auto* const value = const_cast<int32_t*>(reinterpret_cast<const int32_t*>(RipTarget(p, 7)));
+      if (!Readable(value, sizeof(int32_t))) continue;
+      if (detail != nullptr) {
+        char text[96];
+        std::snprintf(text, sizeof(text), "registered as a reference at %p, value at %p", static_cast<const void*>(load),
+                      static_cast<const void*>(value));
+        *detail = text;
+      }
+      return value;
+    }
+  }
+  if (detail != nullptr) *detail = std::to_string(loads.size()) + " name load(s), none registers a reference";
+  return nullptr;
+}
+
 }  // namespace p3rdlss

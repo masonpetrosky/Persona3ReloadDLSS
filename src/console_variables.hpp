@@ -15,5 +15,8 @@ namespace p3rdlss {
 int32_t* FindIntConsoleVariable(const wchar_t* name, std::string* detail);
 // The same for a TAutoConsoleVariable<float>, whose registration the compiler lays out the same way.
 float* FindFloatConsoleVariable(const wchar_t* name, std::string* detail);
+// An int console variable registered through an FAutoConsoleVariableRef (r.RayTracing.Reflections and
+// .AmbientOcclusion in 4.27): the int the engine reads, one copy, or null.
+int32_t* FindIntConsoleVariableRef(const wchar_t* name, std::string* detail);
 
 }  // namespace p3rdlss

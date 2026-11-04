@@ -71,6 +71,7 @@ what the add-on is doing. The add-on logs to `ReShade.log`, prefixed `[P3RDLSS]`
 | `GameExposure` | 1 | DLSS gets the game's eye adaptation exposure; 0 lets DLSS estimate one |
 | `SsaoBlueNoise` | 1 | while DLSS runs, SSAO's noise is spatiotemporal blue noise, new every frame, instead of the game's 4x4 tile that steps with the jitter (a fine lattice on skin under DLSS); 0 keeps the game's noise |
 | `RayTracedShadows` | 0 | 1: shadows from the game's own ray tracing (`r.RayTracing.Shadows`, which the game leaves at 0) instead of its shadow maps, with or without DLSS: sharper, more defined shadows. About 1.5 ms a frame in Paulownia Mall at Performance on an RTX 5070 Ti, more at higher render scales; needs a ray tracing card |
+| `RayTracedTranslucency` | 0 | 1: glass and other see-through surfaces from the game's own ray tracing (`r.RayTracing.Translucency`, which the game leaves to its post process settings), with ray traced reflections and refraction. About 0.6 ms a frame there; needs a ray tracing card |
 | `MotionVectors` | 0 | development: 1 camera motion only, 2 none |
 
 ## HUD fix (a second add-on)
