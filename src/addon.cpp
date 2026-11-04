@@ -265,6 +265,25 @@ EngineVariable<float> g_screen_percentage;  // r.ScreenPercentage: the render sc
 // r.AmbientOcclusionLevels: SSAO's levels (-1 automatic, 0 off). Development: off from the overlay, to test whether
 // the 4x4 grid DLSS shows on skin and in corners comes from SSAO's noise (DevDumps=1).
 EngineVariable<int32_t> g_ao_levels;
+
+// Development: the game's ray tracing. Unreal 4.27's ray tracing is on in this game (it builds acceleration structures
+// every frame), but every ray traced effect is off; the game also switches them per area (DT_FldRaytraceTable,
+// AtlRayTraceEnable; docs/recon.md). Each effect's variable is held at the game's value (-1), off (0) or on (1) from
+// the overlay or dev\rt.txt, not saved. The counters are the last frame's ray dispatches and acceleration structure
+// builds.
+constexpr int kRtCount = 5;
+constexpr const wchar_t* kRtVariables[kRtCount] = {L"r.RayTracing.Reflections", L"r.RayTracing.AmbientOcclusion",
+                                                   L"r.RayTracing.Shadows", L"r.RayTracing.GlobalIllumination",
+                                                   L"r.RayTracing.Translucency"};
+constexpr const char* kRtLabels[kRtCount] = {"RT reflections", "RT ambient occlusion", "RT shadows",
+                                             "RT global illumination", "RT translucency"};
+constexpr const char* kRtKeys[kRtCount] = {"refl", "ao", "shadows", "gi", "transl"};
+EngineVariable<int32_t> g_rt_vars[kRtCount];
+std::atomic<int> g_rt_modes[kRtCount] = {-1, -1, -1, -1, -1};
+std::atomic<uint32_t> g_rt_rays_now{0}, g_rt_builds_now{0}, g_rt_top_now{0};
+std::atomic<uint32_t> g_rt_rays_last{0}, g_rt_builds_last{0}, g_rt_top_last{0};
+std::atomic<uint32_t> g_rt_ray_width{0}, g_rt_ray_height{0};  // the last ray dispatch's size
+std::atomic<bool> g_rt_rays_logged{false};
 std::atomic<bool> g_dev_no_ssao{false};
 
 p3rdlss::Reflex g_reflex;  // started by the NVIDIA thread; g_reflex_ready once it has run
@@ -593,7 +612,9 @@ std::atomic<uint64_t> g_trace_seq{0};
 std::mutex g_trace_mutex;
 std::vector<std::pair<uint64_t, std::string>> g_trace_lines;
 
-void DevTrace(command_list* cmd, bool dispatch, uint32_t a, uint32_t b, uint32_t c) {
+// `kind`: "draw" (graphics), or "dispatch", "rays", "build_as" (compute root signature).
+void DevTrace(command_list* cmd, const char* kind, uint32_t a, uint32_t b, uint32_t c) {
+  const bool dispatch = std::strcmp(kind, "draw") != 0;
   if (g_trace_frame.load(std::memory_order_relaxed) != g_frame.load(std::memory_order_relaxed)) return;
   device* const dev = cmd->get_device();
   auto* const data = cmd->get_private_data<CmdData>();
@@ -602,7 +623,7 @@ void DevTrace(command_list* cmd, bool dispatch, uint32_t a, uint32_t b, uint32_t
   const uint64_t seq = g_trace_seq++;
   char head[96];
   std::snprintf(head, sizeof(head), "%llu t%lu %s %u %u %u", static_cast<unsigned long long>(seq), GetCurrentThreadId(),
-                dispatch ? "dispatch" : "draw", a, b, c);
+                kind, a, b, c);
   std::string line = head;
   {
     std::lock_guard lock(g_dev_mutex);
@@ -646,13 +667,38 @@ void DevTrace(command_list* cmd, bool dispatch, uint32_t a, uint32_t b, uint32_t
 bool OnDevDraw(command_list* cmd, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) {
   DevAoCopy(cmd);
   SsaoDraw(cmd, vertices, instances);
-  if (g_config.dev_dumps) DevTrace(cmd, false, vertices, instances, 0);
+  if (g_config.dev_dumps) DevTrace(cmd, "draw", vertices, instances, 0);
   return false;
 }
 bool OnDevDrawIndexed(command_list* cmd, uint32_t indices, uint32_t instances, uint32_t, int32_t, uint32_t) {
   DevAoCopy(cmd);
   SsaoDraw(cmd, indices, instances);  // the SSAO pass is an indexed full-screen triangle
-  if (g_config.dev_dumps) DevTrace(cmd, false, indices, instances, 1);
+  if (g_config.dev_dumps) DevTrace(cmd, "draw", indices, instances, 1);
+  return false;
+}
+
+// Development: the game's ray dispatches and acceleration structure builds, counted per frame and traced.
+bool OnDispatchRays(command_list* cmd, resource, uint64_t, uint64_t, resource, uint64_t, uint64_t, uint64_t, resource,
+                    uint64_t, uint64_t, uint64_t, resource, uint64_t, uint64_t, uint64_t, uint32_t width,
+                    uint32_t height, uint32_t depth) {
+  ++g_rt_rays_now;
+  g_rt_ray_width = width;
+  g_rt_ray_height = height;
+  if (!g_rt_rays_logged.exchange(true)) {
+    char text[120];
+    std::snprintf(text, sizeof(text), "Ray tracing: the game traces rays (the first dispatch %ux%ux%u, frame %llu).",
+                  width, height, depth, static_cast<unsigned long long>(g_frame.load()));
+    Log(reshade::log::level::info, text);
+  }
+  if (g_config.dev_dumps) DevTrace(cmd, "rays", width, height, depth);
+  return false;
+}
+bool OnBuildAccelerationStructure(command_list* cmd, acceleration_structure_type type, acceleration_structure_build_flags,
+                                  uint32_t input_count, const acceleration_structure_build_input*, resource, uint64_t,
+                                  resource_view, resource_view, acceleration_structure_build_mode mode) {
+  ++g_rt_builds_now;
+  if (type == acceleration_structure_type::top_level) ++g_rt_top_now;
+  if (g_config.dev_dumps) DevTrace(cmd, "build_as", static_cast<uint32_t>(type), input_count, static_cast<uint32_t>(mode));
   return false;
 }
 
@@ -690,6 +736,29 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
       fs::remove(trigger, error);
       Log(reshade::log::level::info, std::string("Development: blue-noise SSAO ") +
                                          (g_config.ssao_blue_noise ? "on" : "off") + " (dev\\ssao.txt).");
+    }
+  }
+  if (frame % 30 == 25) {  // dev\rt.txt: "game", or keys refl ao shadows gi transl = -1 (the game's), 0 or 1
+    const fs::path trigger = g_dev_dir / L"rt.txt";
+    std::error_code error;
+    if (fs::exists(trigger, error)) {
+      char text[160] = {};
+      if (FILE* const f = DevOpen(trigger, L"rb")) {
+        std::fread(text, 1, sizeof(text) - 1, f);
+        std::fclose(f);
+      }
+      fs::remove(trigger, error);
+      if (std::strstr(text, "game") != nullptr)
+        for (auto& mode : g_rt_modes) mode = -1;
+      for (int i = 0; i < kRtCount; ++i) {
+        const std::string key = std::string(kRtKeys[i]) + "=";
+        if (const char* const at = std::strstr(text, key.c_str()))
+          g_rt_modes[i] = std::clamp(std::atoi(at + key.size()), -1, 1);
+      }
+      std::string modes;
+      for (int i = 0; i < kRtCount; ++i)
+        modes += std::string(i ? ", " : "") + kRtKeys[i] + " " + std::to_string(g_rt_modes[i].load());
+      Log(reshade::log::level::info, "Development: ray tracing " + modes + " (dev\\rt.txt).");
     }
   }
   if (frame % 30 == 15) {
@@ -1715,19 +1784,22 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
   }
   if (g_config.dev_dumps && g_dev_frames_left.load() > 0) {
     const int32_t* const samples = g_taa_samples.load();
-    char json[640];
+    char json[768];
     std::snprintf(json, sizeof(json),
                   "{\"frame\": %llu, \"dispatch\": %llu, \"render\": [%u, %u], \"input\": [%u, %u], \"output\": [%u, %u], "
                   "\"jitter\": [%.6f, %.6f], \"pre_exposure\": %.6g, \"phases\": %d, \"reset\": %d, \"mode\": %d, "
                   "\"preset\": %d, \"taa_params\": [%.0f, %.0f, %.4f, %.4f], \"ssao_off\": %d, \"ssao_blue_noise\": %d, "
-                  "\"ssao_blue\": %d, \"ssao_step\": %d, \"ssao_zeroed\": %d, \"stbn_frame\": %llu}",
+                  "\"ssao_blue\": %d, \"ssao_step\": %d, \"ssao_zeroed\": %d, \"stbn_frame\": %llu, "
+                  "\"rt\": [%d, %d, %d, %d, %d], \"rt_rays\": %u, \"rt_builds\": %u}",
                   static_cast<unsigned long long>(frame), static_cast<unsigned long long>(dispatch), render_width,
                   render_height, in_width, in_height, width, height, jitter_x, jitter_y, c.pre_exposure,
                   samples != nullptr ? samples[1] : -1, in.reset ? 1 : 0, g_config.mode, g_config.preset,
                   c.taa_params[0], c.taa_params[1], c.taa_params[2], c.taa_params[3], g_dev_no_ssao.load() ? 1 : 0,
                   g_config.ssao_blue_noise ? 1 : 0, g_noise_active.load() ? 1 : 0, g_ao_step.load(),
                   g_ao_zeroed.load() ? 1 : 0,
-                  static_cast<unsigned long long>(g_noise_written.load()));
+                  static_cast<unsigned long long>(g_noise_written.load()), g_rt_modes[0].load(), g_rt_modes[1].load(),
+                  g_rt_modes[2].load(), g_rt_modes[3].load(), g_rt_modes[4].load(), g_rt_rays_last.load(),
+                  g_rt_builds_last.load());
     DevDumpFrame(cmd_list, color, render_width, render_height, output, width, height, json);
   }
   g_last_dlss_frame = frame;
@@ -1739,16 +1811,17 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
   const uint64_t frames = ++g_dlss_frames;
   if (frames == 1 || frames % 3000 == 0) {
     const int32_t* const samples = g_taa_samples.load();
-    char text[320];
+    char text[400];
     std::snprintf(text, sizeof(text),
                   "DLSS frame %llu (TAA dispatch %llu): %ux%u to %ux%u, jitter %+.3f %+.3f px, %d jitter phases, "
                   "corner jitter frames %llu, TAA sample index %.0f of %.0f, pre-exposure %.3g, camera cut %d, "
-                  "reset %d, failures %llu",
+                  "reset %d, failures %llu, ray dispatches %u and acceleration structure builds %u a frame",
                   static_cast<unsigned long long>(frames), static_cast<unsigned long long>(dispatch), render_width,
                   render_height, width, height, jitter_x, jitter_y, samples != nullptr ? samples[1] : -1,
                   static_cast<unsigned long long>(g_corner_jitter_frames.load()), c.taa_params[0], c.taa_params[1],
                   c.pre_exposure,
-                  c.camera_cut ? 1 : 0, in.reset ? 1 : 0, static_cast<unsigned long long>(g_failures.load()));
+                  c.camera_cut ? 1 : 0, in.reset ? 1 : 0, static_cast<unsigned long long>(g_failures.load()),
+                  g_rt_rays_last.load(), g_rt_builds_last.load());
     Log(reshade::log::level::info, text);
   }
   return true;
@@ -1859,7 +1932,7 @@ bool OnDispatch(command_list* cmd_list, uint32_t gx, uint32_t gy, uint32_t gz) {
   DevAoCopy(cmd_list);
   auto* const data = cmd_list->get_private_data<CmdData>();
   if (data == nullptr) return false;
-  if (g_config.dev_dumps) DevTrace(cmd_list, true, gx, gy, gz);
+  if (g_config.dev_dumps) DevTrace(cmd_list, "dispatch", gx, gy, gz);
   if (data->taa_like) LogTaaPass(cmd_list, *data, gx, gy, gz);
   if (data->taa == kNotTaa) return false;
   if (!ReplaceTaa(cmd_list, *data)) return false;
@@ -1950,6 +2023,15 @@ void StartNvidia(ID3D12Device* device) {
   if (int32_t* const ao = p3rdlss::FindIntConsoleVariable(L"r.AmbientOcclusionLevels", &g_ao_levels.detail))
     g_ao_levels.Found(ao);
   {
+    std::string found;
+    for (int i = 0; i < kRtCount; ++i) {
+      int32_t* const v = p3rdlss::FindIntConsoleVariable(kRtVariables[i], &g_rt_vars[i].detail);
+      if (v != nullptr) g_rt_vars[i].Found(v);
+      found += std::string(i ? ", " : "") + kRtKeys[i] + " " + (v != nullptr ? std::to_string(v[1]) : "not found");
+    }
+    Log(reshade::log::level::info, "The game's ray tracing variables: " + found + ".");
+  }
+  {
     float* percent = p3rdlss::FindFloatConsoleVariable(L"r.ScreenPercentage", &g_screen_percentage.detail);
     const auto is_percent = [](float v) { return std::isfinite(v) && v >= 1.0f && v <= 400.0f; };
     if (percent != nullptr && !(is_percent(percent[0]) && is_percent(percent[1]))) {
@@ -2018,6 +2100,7 @@ void OnDestroyDevice(device* dev) {
   g_sync_interval.Restore();
   g_screen_percentage.Restore();
   g_ao_levels.Restore();
+  for (auto& v : g_rt_vars) v.Restore();
   if (g_reflex_ready.exchange(false)) g_reflex.Configure(false, 0);
   if (float* const bias = g_mip_bias_offset.exchange(nullptr)) {
     bias[0] = g_mip_bias_game[0];
@@ -2074,6 +2157,14 @@ bool KeyPressed(int vk) {
 // The engine's settings DLSS wants while it runs, the game's otherwise.
 void ApplyEngineVariables() {
   g_ao_levels.Apply(g_dev_no_ssao.load(), 0);
+  for (int i = 0; i < kRtCount; ++i) {
+    const int mode = g_rt_modes[i];
+    if (g_rt_vars[i].Apply(mode >= 0, mode)) {
+      char text[120];
+      std::snprintf(text, sizeof(text), "The game set %ls to %d.", kRtVariables[i], g_rt_vars[i].game[1]);
+      Log(reshade::log::level::info, text);
+    }
+  }
   const bool dlss = g_config.enabled && g_dlss_available;
   // The jitter phases. The game's own changes of the variable land in [0] first, so [0] keeps its value; the jitter
   // reads [1]. Below 100% the upsampling path multiplies them by 1 / scale^2, and this game keeps the sample index in
@@ -2156,6 +2247,9 @@ void OnPresent(command_queue* queue, swapchain*, const rect*, const rect*, uint3
     Log(reshade::log::level::info, g_config.enabled ? "DLSS on." : "DLSS off (game TAA).");
   }
   ApplyEngineVariables();
+  g_rt_rays_last = g_rt_rays_now.exchange(0);
+  g_rt_builds_last = g_rt_builds_now.exchange(0);
+  g_rt_top_last = g_rt_top_now.exchange(0);
 
   if (g_recreate.load() && g_nvidia_ready) {
     queue->wait_idle();
@@ -2340,6 +2434,26 @@ void OnOverlay(effect_runtime*) {
       ImGui::Text("r.AmbientOcclusionLevels: the game's %d, now %d", g_ao_levels.game[1], g_ao_levels.values.load()[1]);
     else
       ImGui::TextWrapped("r.AmbientOcclusionLevels not found: %s", g_ao_levels.detail.c_str());
+    ImGui::Separator();
+    ImGui::TextUnformatted("Development: the game's ray tracing (not saved)");
+    static const char* const kRtModes[] = {"The game's", "Off", "On"};
+    for (int i = 0; i < kRtCount; ++i) {
+      int rt_index = g_rt_modes[i].load() + 1;
+      ImGui::SetNextItemWidth(120.0f);
+      if (ImGui::Combo(kRtLabels[i], &rt_index, kRtModes, 3)) {
+        g_rt_modes[i] = rt_index - 1;
+        Log(reshade::log::level::info, std::string("Development: ") + kRtLabels[i] + " " + kRtModes[rt_index] + ".");
+      }
+      ImGui::SameLine();
+      if (const int32_t* const v = g_rt_vars[i].values.load())
+        ImGui::Text("the game's %d, now %d (the game wrote it %llu times)", g_rt_vars[i].game[1], v[1],
+                    static_cast<unsigned long long>(g_rt_vars[i].game_writes));
+      else
+        ImGui::TextWrapped("not found: %s", g_rt_vars[i].detail.c_str());
+    }
+    ImGui::Text("Last frame: %u ray dispatches (the last %ux%u), %u acceleration structure builds (%u top level)",
+                g_rt_rays_last.load(), g_rt_ray_width.load(), g_rt_ray_height.load(), g_rt_builds_last.load(),
+                g_rt_top_last.load());
   }
   if (g_corner_jitter_frames.load() != 0)
     ImGui::TextWrapped("Jitter stuck at the pixel's corner in %llu frames (the engine's sample index wrapped: more "
@@ -2405,6 +2519,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
       reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
       reshade::register_event<reshade::addon_event::init_resource>(OnInitResource);
       reshade::register_event<reshade::addon_event::barrier>(OnBarrier);
+      reshade::register_event<reshade::addon_event::dispatch_rays>(OnDispatchRays);
+      reshade::register_event<reshade::addon_event::build_acceleration_structure>(OnBuildAccelerationStructure);
       reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
           [](command_list* cmd_list, uint32_t, const resource_view*, resource_view) { DevAoCopy(cmd_list); });
       reshade::register_event<reshade::addon_event::present>(OnPresent);

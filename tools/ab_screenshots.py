@@ -13,6 +13,13 @@ measurement). The first and last states should match except for things that move
 one comes from the switch. If it stops after switching DLSS off, it switches DLSS back on once the game is in front.
 Copies the screenshots, presentmon.csv and timeline.json to --out (default captures/shots/<date time>) and prints
 each state's frame rate. --dry-run only looks for the window.
+
+  python tools/ab_screenshots.py --rt game "refl=1" "refl=1 ao=1" game [--trace] [--dumps 2]
+
+With --rt (the add-on with DevDumps=1) the states are the game's ray traced effects instead: each one is written to
+the add-on's dev\\rt.txt (keys refl, ao, shadows, gi, transl = -1 the game's, 0 off, 1 on; "game" for all the game's),
+DLSS stays on, and the effects go back to the game's at the end. --trace takes a pass trace and --dumps N dumps N
+DLSS frames in each state, after the frame rate and before the screenshot.
 """
 import argparse
 import csv
@@ -156,6 +163,21 @@ def screenshots():
     return {f: os.path.getmtime(os.path.join(WIN64, f)) for f in os.listdir(WIN64) if f.lower().endswith(".png")}
 
 
+DEV = os.path.join(WIN64, "Persona3ReloadDLSS", "dev")
+
+
+def trigger(name, text, timeout=10.0):
+    """Writes one of the add-on's development trigger files and waits until the add-on has taken it."""
+    path = os.path.join(DEV, name)
+    with open(path, "w") as f:
+        f.write(text)
+    end = time.time() + timeout
+    while os.path.exists(path):
+        if time.time() > end:
+            raise RuntimeError("the add-on did not take dev\\%s (DevDumps=1?)" % name)
+        time.sleep(0.05)
+
+
 def frame_stats(csv_path, segments):
     """Per segment: frames, average fps, median frame time, median GPU busy, from the busiest swap chain."""
     chains = {}
@@ -193,7 +215,12 @@ def main():
     parser.add_argument("--fps", type=float, default=6.0, help="seconds of frame rate per state (0: none)")
     parser.add_argument("--out", default=os.path.join(ROOT, "captures", "shots", time.strftime("%Y-%m-%d %H%M%S")))
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--rt", nargs="+", help="ray tracing states for dev\\rt.txt instead of the F9 A/B/A")
+    parser.add_argument("--trace", action="store_true", help="with --rt: a pass trace in each state")
+    parser.add_argument("--dumps", type=int, default=0, help="with --rt: DLSS frames to dump in each state")
     args = parser.parse_args()
+    labels = ["%d %s" % (i + 1, s) for i, s in enumerate(args.rt)] if args.rt else ["1 DLSS", "2 game TAA",
+                                                                                     "3 DLSS again"]
 
     hwnd = find_game_window()
     if hwnd is None:
@@ -219,8 +246,11 @@ def main():
     toggles = 0
     try:
         time.sleep(args.settle)  # the game may have paused while it was behind another window; PresentMon starts
-        for i, label in enumerate(["1 DLSS", "2 game TAA", "3 DLSS again"]):
-            if i > 0:
+        for i, label in enumerate(labels):
+            if args.rt:
+                trigger("rt.txt", args.rt[i])
+                time.sleep(args.settle)
+            elif i > 0:
                 press(hwnd, VK_F9)
                 toggles += 1
                 time.sleep(args.settle)
@@ -228,6 +258,12 @@ def main():
                 start = qpc()
                 time.sleep(args.fps)
                 timeline["segments"].append({"label": label, "start": start, "end": qpc()})
+            if args.rt and args.trace:
+                trigger("trace.txt", "1")
+                time.sleep(1.0)
+            if args.rt and args.dumps > 0:
+                trigger("dump.txt", str(args.dumps))
+                time.sleep(1.5)
             press(hwnd, VK_NEXT, extended=True)
             timeline["shots"].append({"label": label, "qpc": qpc()})
             print("shot", label, flush=True)
@@ -235,6 +271,12 @@ def main():
     except RuntimeError as error:
         print("Stopped: %s." % error)
     finally:
+        if args.rt:
+            try:
+                trigger("rt.txt", "game")
+                print("Ray tracing back to the game's.")
+            except RuntimeError as error:
+                print("WARNING: %s; the ray tracing switches stay as they are until the game restarts." % error)
         if toggles % 2:
             # DLSS was left off: switch it back on once the game is in front again (up to 10 minutes).
             for _ in range(1200):
@@ -264,14 +306,15 @@ def main():
     with open(log, "rb") as handle:
         handle.seek(log_start)
         for line in handle.read().decode("utf-8", "replace").splitlines():
-            if "[P3RDLSS]" in line and ("DLSS on" in line or "DLSS off" in line or "Created the DLSS" in line):
-                print("  log: " + line.strip()[-120:])
+            if "[P3RDLSS]" in line and ("DLSS on" in line or "DLSS off" in line or "Created the DLSS" in line or
+                                        "ray tracing" in line.lower() or "RayTracing" in line or "traced frame" in line):
+                print("  log: " + line.strip()[-150:])
     if pm is not None and os.path.exists(os.path.join(args.out, "presentmon.csv")):
         print("%-14s %7s %8s %10s %10s" % ("state", "frames", "fps", "frame ms", "GPU busy"))
         for label, n, fps, ft, gpu in frame_stats(os.path.join(args.out, "presentmon.csv"), timeline["segments"]):
             print("%-14s %7d %8.1f %10.2f %10.2f" % (label, n, fps, ft, gpu))
-    if len(new) != 3:
-        sys.exit("Expected 3 new screenshots, found %d." % len(new))
+    if len(new) != len(labels):
+        sys.exit("Expected %d new screenshots, found %d." % (len(labels), len(new)))
 
 
 main()
