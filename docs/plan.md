@@ -109,6 +109,12 @@ Expected obstacles:
    version) and on Nexus the 0.1.1 zip as the update of the main file (0.1.0 archived), mod version 0.1.1, three
    changelog lines, and in the description a bullet, a changelog line and a sentence in "How it works".
 
+6. **Ray tracing.** The user asked whether the game's ray tracing is state of the art. The game keeps Unreal 4.27's
+   ray tracing on and ray traces the reflections of some areas itself (Paulownia Mall), with everything else off
+   ([recon.md](recon.md), "The game's ray tracing"). The mall's reflections look clean under DLSS (no Ray
+   Reconstruction needed); ray traced shadows cost 1.5 ms there at Performance and the user found them "very
+   noticeable": setting `RayTracedShadows` (off by default; on in the user's ini), not installed yet.
+
 Later, if wanted: DLSS Frame Generation and Reflex, as in EldenRingDLSS 0.4.0.
 
 ## HUD fix: RenoDX's minimap flash (a second add-on)

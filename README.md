@@ -70,6 +70,7 @@ what the add-on is doing. The add-on logs to `ReShade.log`, prefixed `[P3RDLSS]`
 | `FrameRateCap` | 0 | 0 keeps the game's frame rate limit; otherwise the game presents on every refresh (`rhi.SyncInterval` 1 instead of the game's 2 at 120 fps) and Reflex's sleep holds this cap (`t.MaxFPS` without Reflex); with a variable refresh rate display a few frames under its refresh rate, such as 237 at 240 Hz |
 | `GameExposure` | 1 | DLSS gets the game's eye adaptation exposure; 0 lets DLSS estimate one |
 | `SsaoBlueNoise` | 1 | while DLSS runs, SSAO's noise is spatiotemporal blue noise, new every frame, instead of the game's 4x4 tile that steps with the jitter (a fine lattice on skin under DLSS); 0 keeps the game's noise |
+| `RayTracedShadows` | 0 | 1: shadows from the game's own ray tracing (`r.RayTracing.Shadows`, which the game leaves at 0) instead of its shadow maps, with or without DLSS: sharper, more defined shadows. About 1.5 ms a frame in Paulownia Mall at Performance on an RTX 5070 Ti, more at higher render scales; needs a ray tracing card |
 | `MotionVectors` | 0 | development: 1 camera motion only, 2 none |
 
 ## HUD fix (a second add-on)

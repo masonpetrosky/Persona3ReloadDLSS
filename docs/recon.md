@@ -275,3 +275,32 @@ shaders, DLSS's input and output, the SSAO pass's output, a one-frame pass trace
   cheek in DLSS's output shows irregular grain instead of a lattice. The grain's energy is about what it was: DLSS
   keeps per-frame noise rather than averaging it out as the game's TAA does. The user: "looks good" (`SsaoBlueNoise`,
   on by default). The add-on writes each frame at the present, on the swap chain's queue between frames.
+
+### The game's ray tracing (2026-11-03)
+
+- Unreal 4.27's ray tracing is on (`r.RayTracing` at startup; nothing in the user's configs): the RenderDoc captures'
+  recorded calls (no replay needed) have 21 to 24 `BuildRaytracingAccelerationStructure` calls a frame in the dorm
+  lounge (10211), the school entrance (9458) and the HUD capture (38307), and no `DispatchRays`. In Paulownia Mall at
+  Performance the add-on counts 219 bottom-level updates (refits of the animated characters, mostly one geometry each)
+  and one top-level build a frame.
+- The game's own switches: `DT_FldRaytraceTable` (a per-area table, under `/Game/Xrd777/` and `/Game/Astrea/`),
+  `RaytraceFieldData`, `RaytraceActorData`, `RaytracePlanarReflectionActorData`, the console command
+  `AtlRayTraceEnable` among the `Atl*` exec commands, and a parameter list "quality, percent, raytrace,
+  planarReflection". The add-on finds `r.RayTracing.Shadows` (the game's 0), `GlobalIllumination` and `Translucency`
+  (-1); its lookup misses `r.RayTracing.Reflections` and `AmbientOcclusion` (registered another way). Ultra+ (Nexus
+  71) turns ray traced reflections and AO on; its EnableRT add-on stops the game from turning the reflections off at
+  each level load.
+- Paulownia Mall's floor gets ray traced reflections from the game itself (`tools/ab_screenshots.py --rt ... --trace`,
+  dev\trace_018585): a ray pass at the render size (1920x1088 at Performance), a sort by material (CS `5797618e`, 510
+  groups), a second ray pass over all 2,088,960 sorted rays (deferred material shading), Unreal's reflection denoiser
+  (three 240x135 compute passes: `b9b914c7`, `a9437076`, `95f1f761`) and a full-screen composite (PS `a9bea77f`). The
+  dorm lounge uses the planar reflection instead (a second render of the scene at 75% of the output). The user: the
+  mall's floor reflections look clean under DLSS, so Ray Reconstruction is not needed for them.
+- `r.RayTracing.Shadows` 1: 20 ray passes, one per shadowed light over its screen rectangle (one 1920x1080, the
+  directional light; 19 local lights from 138x950 to 1147x1056), and the shadow maps' draws go (2233 draws in the traced
+  frame, 1860 with ray traced shadows). PresentMon in the mall at Performance (`captures/shots/2026-11-03-rt`): the
+  game's state 140.8 fps (GPU busy 6.39 ms), ray traced shadows 124.4 fps (7.88 ms), with ray traced translucency too
+  115.6 fps (8.50 ms), the game's state again 142.9 fps. The user: ray traced shadows are "very noticeable", the player
+  character's shadow "way more defined"; only one shadow of him shows although the 19 local lights' shadows are traced
+  too (faint around him). Setting `RayTracedShadows` (off by default). Many shadowed lights at a fixed cost is what
+  Unreal 5.5's MegaLights does; it is part of UE5's renderer and cannot be moved into this game.

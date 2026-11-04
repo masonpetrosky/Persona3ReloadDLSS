@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Ray-traced shadows (`RayTracedShadows`, off by default): the game keeps Unreal's ray tracing on (its reflections use
+  it in places such as Paulownia Mall) but its ray-traced shadows off. On, the shadows come from ray tracing instead of
+  shadow maps: sharper and more defined, the characters' most of all, at about 1.5 ms a frame at Performance.
+
 ## 0.1.1 (2026-11-03)
 
 - Blue-noise SSAO (`SsaoBlueNoise`, on by default): the game's ambient occlusion rotates its samples by a 4x4 tile of

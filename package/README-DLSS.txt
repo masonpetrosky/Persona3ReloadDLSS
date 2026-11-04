@@ -35,6 +35,8 @@ Using it
   - Texture mip bias and jitter phases: set as NVIDIA's DLSS guide asks, by default.
   - Blue-noise SSAO: on by default. The game's ambient occlusion noise would leave a fine lattice on skin and in
     corners under DLSS; this replaces it with blue noise that changes every frame.
+  - Ray-traced shadows: off by default. The game has ray tracing on but leaves its shadows off; this turns them on
+    for sharper, more defined shadows, at about 1.5 ms a frame (more at higher render scales). Needs an RTX card.
 - ReShade.log in P3R\Binaries\Win64 has the add-on's messages, prefixed [P3RDLSS].
 
 HDR

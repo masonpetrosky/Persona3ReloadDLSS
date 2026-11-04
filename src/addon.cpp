@@ -165,6 +165,9 @@ struct Config {
   int motion_mode = 0;        // development: 0 the game's velocity and camera motion, 1 camera motion only, 2 zero
   // While DLSS runs, SSAO's noise is spatiotemporal blue noise instead of the game's 4x4 tile (SSAO below).
   std::atomic<bool> ssao_blue_noise{true};
+  // Shadows from the game's ray tracing instead of its shadow maps: r.RayTracing.Shadows held at 1 (the game keeps
+  // its ray tracing on but this at 0).
+  std::atomic<bool> rt_shadows{false};
   // Development: frame and shader dumps for offline analysis (DevDump below), read at load.
   bool dev_dumps = false;
 };
@@ -278,6 +281,7 @@ constexpr const wchar_t* kRtVariables[kRtCount] = {L"r.RayTracing.Reflections", 
 constexpr const char* kRtLabels[kRtCount] = {"RT reflections", "RT ambient occlusion", "RT shadows",
                                              "RT global illumination", "RT translucency"};
 constexpr const char* kRtKeys[kRtCount] = {"refl", "ao", "shadows", "gi", "transl"};
+constexpr int kRtShadows = 2;  // r.RayTracing.Shadows, also the RayTracedShadows setting
 EngineVariable<int32_t> g_rt_vars[kRtCount];
 std::atomic<int> g_rt_modes[kRtCount] = {-1, -1, -1, -1, -1};
 std::atomic<uint32_t> g_rt_rays_now{0}, g_rt_builds_now{0}, g_rt_top_now{0};
@@ -390,6 +394,7 @@ void LoadConfig() {
   g_config.log_taa_passes = ReadInt(L"LogTaaPasses", 0) != 0;
   g_config.dev_dumps = ReadInt(L"DevDumps", 0) != 0;
   g_config.ssao_blue_noise = ReadInt(L"SsaoBlueNoise", 1) != 0;
+  g_config.rt_shadows = ReadInt(L"RayTracedShadows", 0) != 0;
   g_config.game_exposure = ReadInt(L"GameExposure", 1) != 0;
   g_config.motion_mode = std::clamp(ReadInt(L"MotionVectors", 0), 0, 2);
 }
@@ -407,6 +412,7 @@ void SaveConfig() {
   WriteInt(L"GameExposure", g_config.game_exposure);
   WriteInt(L"MotionVectors", g_config.motion_mode);
   WriteInt(L"SsaoBlueNoise", g_config.ssao_blue_noise);
+  WriteInt(L"RayTracedShadows", g_config.rt_shadows);
   for (const wchar_t* const test_key : {L"SsaoNoise", L"SsaoNoiseFix"})  // test builds' keys
     WritePrivateProfileStringW(L"Persona3ReloadDLSS", test_key, nullptr, g_ini_path.c_str());
 }
@@ -2158,7 +2164,16 @@ bool KeyPressed(int vk) {
 void ApplyEngineVariables() {
   g_ao_levels.Apply(g_dev_no_ssao.load(), 0);
   for (int i = 0; i < kRtCount; ++i) {
-    const int mode = g_rt_modes[i];
+    int mode = g_rt_modes[i];  // development: the overlay's or dev\rt.txt's switch, -1 for none
+    if (mode < 0 && i == kRtShadows && g_config.rt_shadows) mode = 1;
+    static bool overridden[kRtCount] = {};
+    if ((mode >= 0) != overridden[i] && g_rt_vars[i].values.load() != nullptr) {
+      overridden[i] = mode >= 0;
+      char text[120];
+      std::snprintf(text, sizeof(text), overridden[i] ? "%ls held at %d." : "%ls back to the game's.",
+                    kRtVariables[i], mode);
+      Log(reshade::log::level::info, text);
+    }
     if (g_rt_vars[i].Apply(mode >= 0, mode)) {
       char text[120];
       std::snprintf(text, sizeof(text), "The game set %ls to %d.", kRtVariables[i], g_rt_vars[i].game[1]);
@@ -2343,6 +2358,17 @@ void OnOverlay(effect_runtime*) {
   ImGui::SetItemTooltip("The game's ambient occlusion rotates its samples by a 4x4 tile of noise that steps with the "
                         "camera jitter, so DLSS keeps it as a fine lattice on skin and in corners. On: while DLSS "
                         "runs, that noise is spatiotemporal blue noise, new every frame and without a tile.");
+  bool rt_shadows = g_config.rt_shadows;
+  ImGui::BeginDisabled(g_rt_vars[kRtShadows].values.load() == nullptr);
+  if (ImGui::Checkbox("Ray-traced shadows", &rt_shadows)) {
+    g_config.rt_shadows = rt_shadows;
+    SaveConfig();
+  }
+  ImGui::EndDisabled();
+  ImGui::SetItemTooltip("Shadows from the game's own ray tracing instead of its shadow maps: sharper, more defined "
+                        "shadows, the characters' most of all. The game keeps its ray tracing on but these shadows "
+                        "off. Costs about 1.5 ms a frame in Paulownia Mall at Performance on an RTX 5070 Ti, more "
+                        "at higher render scales. Needs a ray tracing (RTX) card; works with or without DLSS.");
 
   ImGui::Separator();
   if (ImGui::Checkbox("NVIDIA Reflex low latency", &g_config.reflex)) SaveConfig();
@@ -2422,6 +2448,14 @@ void OnOverlay(effect_runtime*) {
       std::lock_guard lock(g_noise_mutex);
       ImGui::TextWrapped("%s", g_noise_status.c_str());
     }
+  }
+  if (g_config.rt_shadows) {
+    if (const int32_t* const v = g_rt_vars[kRtShadows].values.load())
+      ImGui::Text("Ray-traced shadows: r.RayTracing.Shadows %d (the game's %d), last frame %u ray dispatches", v[1],
+                  g_rt_vars[kRtShadows].game[1], g_rt_rays_last.load());
+    else
+      ImGui::TextWrapped("Ray-traced shadows: r.RayTracing.Shadows not found (%s)",
+                         g_rt_vars[kRtShadows].detail.c_str());
   }
   if (g_config.dev_dumps) {
     ImGui::Separator();
