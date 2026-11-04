@@ -40,6 +40,7 @@
 #include "reflex.hpp"
 #include "state_tracking.hpp"
 #include "kMotionVectorsCs.h"
+#include "kRtAoCompositePs.h"
 
 extern "C" __declspec(dllexport) const char* NAME = "Persona 3 Reload DLSS";
 extern "C" __declspec(dllexport) const char* DESCRIPTION =
@@ -296,6 +297,10 @@ std::atomic<uint32_t> g_rt_rays_now{0}, g_rt_builds_now{0}, g_rt_top_now{0};
 std::atomic<uint32_t> g_rt_rays_last{0}, g_rt_builds_last{0}, g_rt_top_last{0};
 std::atomic<uint32_t> g_rt_ray_width{0}, g_rt_ray_height{0};  // the last ray dispatch's size
 std::atomic<bool> g_rt_rays_logged{false};
+// Development: the add-on's ray traced AO composite (AocDraw below): on, and the shading models it skips (bit n:
+// shading model n gets no AO; all but default lit, 1, to begin with).
+std::atomic<bool> g_aoc_on{true};
+std::atomic<uint32_t> g_aoc_skip{0xFFFCu};
 std::atomic<bool> g_dev_no_ssao{false};
 
 p3rdlss::Reflex g_reflex;  // started by the NVIDIA thread; g_reflex_ready once it has run
@@ -619,6 +624,10 @@ void DevDumpFrame(command_list* cmd, resource color, uint32_t render_width, uint
 bool ReadBuffer(device* dev, const buffer_range& range, uint32_t offset, uint32_t size, void* out);  // below
 void SsaoDraw(command_list* cmd, uint32_t vertices, uint32_t instances);                       // below
 void DevAoCopy(command_list* cmd);                                                             // below
+void AocDraw(command_list* cmd, uint32_t vertices, uint32_t instances);                        // below
+void AocPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* subobjects,
+                 pipeline p);                                                                  // below
+void ForgetAocPipeline(device* dev, pipeline p);                                               // below
 
 // A trace of one frame's passes (dev\trace.txt arms it for the next frame; dev\trace_<frame>.txt): every draw and
 // dispatch with its pipeline's shaders, render targets (format, size) and root constant buffers; for dispatches and
@@ -682,12 +691,14 @@ void DevTrace(command_list* cmd, const char* kind, uint32_t a, uint32_t b, uint3
 
 bool OnDevDraw(command_list* cmd, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) {
   DevAoCopy(cmd);
+  AocDraw(cmd, vertices, instances);
   SsaoDraw(cmd, vertices, instances);
   if (g_config.dev_dumps) DevTrace(cmd, "draw", vertices, instances, 0);
   return false;
 }
 bool OnDevDrawIndexed(command_list* cmd, uint32_t indices, uint32_t instances, uint32_t, int32_t, uint32_t) {
   DevAoCopy(cmd);
+  AocDraw(cmd, indices, instances);  // the composite is an indexed full-screen triangle
   SsaoDraw(cmd, indices, instances);  // the SSAO pass is an indexed full-screen triangle
   if (g_config.dev_dumps) DevTrace(cmd, "draw", indices, instances, 1);
   return false;
@@ -771,10 +782,16 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
         if (const char* const at = std::strstr(text, key.c_str()))
           g_rt_modes[i] = std::clamp(std::atoi(at + key.size()), -1, 1);
       }
+      if (const char* const at = std::strstr(text, "aoc=")) g_aoc_on = std::atoi(at + 4) != 0;
+      if (const char* const at = std::strstr(text, "aoskip="))
+        g_aoc_skip = static_cast<uint32_t>(std::strtoul(at + 7, nullptr, 0)) & 0xFFFEu;
       std::string modes;
       for (int i = 0; i < kRtCount; ++i)
         modes += std::string(i ? ", " : "") + kRtKeys[i] + " " + std::to_string(g_rt_modes[i].load());
-      Log(reshade::log::level::info, "Development: ray tracing " + modes + " (dev\\rt.txt).");
+      char aoc[64];
+      std::snprintf(aoc, sizeof(aoc), ", the add-on's AO composite %s, skipping 0x%04x", g_aoc_on ? "on" : "off",
+                    g_aoc_skip.load());
+      Log(reshade::log::level::info, "Development: ray tracing " + modes + aoc + " (dev\\rt.txt).");
     }
   }
   if (frame % 30 == 15) {
@@ -842,8 +859,10 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
   }
 }
 
-void OnInitPipeline(device*, pipeline_layout, uint32_t count, const pipeline_subobject* subobjects, pipeline p) {
+void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* subobjects,
+                    pipeline p) {
   if (g_config.dev_dumps) DevDumpShaders(count, subobjects, p);
+  AocPipeline(dev, layout, count, subobjects, p);
   for (uint32_t i = 0; i < count; ++i) {
     if (subobjects[i].type != pipeline_subobject_type::compute_shader) continue;
     const auto* const cs = static_cast<const shader_desc*>(subobjects[i].data);
@@ -869,7 +888,8 @@ void OnInitPipeline(device*, pipeline_layout, uint32_t count, const pipeline_sub
   }
 }
 
-void OnDestroyPipeline(device*, pipeline p) {
+void OnDestroyPipeline(device* dev, pipeline p) {
+  ForgetAocPipeline(dev, p);
   std::unique_lock lock(g_taa_mutex);
   g_taa_pipelines.erase(p.handle);
   g_compute_digests.erase(p.handle);
@@ -1457,6 +1477,177 @@ void ForgetAoCopy(command_list* cmd_list) {
   }
 }
 
+// --- Development: ray traced AO without the characters ------------------------------------------------------------
+
+// The game's ray traced AO (r.RayTracing.AmbientOcclusion, which the game leaves off) breaks its toon-shaded characters:
+// its composite (pixel shader b9a947d6..., a full-screen triangle after Unreal's AO denoiser) writes
+// 1 + Intensity * (AO - 1) into a target's alpha for every pixel that is not unlit, and the characters come out with
+// glowing rims and dark faces (docs/recon.md, "The game's ray tracing"). The add-on's version (rt_ao_composite.hlsl,
+// same inputs and bindings) skips the shading models set in a mask, which goes into the int of the pass's $Globals that
+// the original leaves unread, and clamps the AO to 0..1. Each game pipeline with that pixel shader gets a copy with the
+// add-on's when the game creates it; at its draw the copy is bound in its place.
+constexpr Digest kRtAoCompositeDigest = {0xb9, 0xa9, 0x47, 0xd6, 0xa9, 0xf1, 0x63, 0x6c,
+                                         0x39, 0xe3, 0xab, 0x73, 0x38, 0xb6, 0xb7, 0x3d};
+constexpr uint32_t kAocSlots = 8;
+struct AocSlot {
+  std::atomic<uint64_t> game{0};  // the game's composite pipeline
+  std::atomic<uint64_t> ours{0};  // its copy with the add-on's pixel shader
+};
+std::array<AocSlot, kAocSlots> g_aoc;
+std::atomic<uint32_t> g_aoc_count{0};    // slots in use or used before
+std::mutex g_aoc_mutex;                  // their creation and destruction
+std::atomic<uint64_t> g_aoc_frame{0};    // g_frame at the last composite draw seen
+std::atomic<bool> g_aoc_replaced{false};  // the add-on's composite ran at that draw
+std::atomic<bool> g_aoc_logged{false};
+
+// From OnInitPipeline: a copy of the game's composite pipeline with the add-on's pixel shader.
+void AocPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* subobjects, pipeline p) {
+  for (uint32_t i = 0; i < count; ++i) {
+    if (subobjects[i].type != pipeline_subobject_type::pixel_shader || subobjects[i].data == nullptr) continue;
+    Digest digest = {};
+    if (!DxilDigest(static_cast<const shader_desc*>(subobjects[i].data), &digest) || digest != kRtAoCompositeDigest)
+      return;
+    std::vector<pipeline_subobject> objects(subobjects, subobjects + count);
+    shader_desc ps = {};
+    ps.code = kRtAoCompositePs;
+    ps.code_size = sizeof(kRtAoCompositePs);
+    objects[i].count = 1;
+    objects[i].data = &ps;
+    pipeline copy = {0};
+    const bool made = dev->create_pipeline(layout, count, objects.data(), &copy);
+    std::lock_guard lock(g_aoc_mutex);
+    const uint32_t used = g_aoc_count.load();
+    uint32_t slot = used < kAocSlots ? used : kAocSlots;
+    for (uint32_t s = 0; s < used; ++s) {
+      if (g_aoc[s].game.load() == 0) {
+        slot = s;
+        break;
+      }
+    }
+    char text[160];
+    if (!made || slot == kAocSlots) {
+      if (made) dev->destroy_pipeline(copy);
+      std::snprintf(text, sizeof(text), "Ray traced AO: no copy of the game's composite pipeline %llx (%s).",
+                    static_cast<unsigned long long>(p.handle), made ? "no free slot" : "create_pipeline failed");
+      Log(reshade::log::level::warning, text);
+      return;
+    }
+    g_aoc[slot].ours = copy.handle;
+    g_aoc[slot].game = p.handle;
+    if (slot == used) g_aoc_count = used + 1;
+    std::snprintf(text, sizeof(text), "Ray traced AO: the add-on's composite is ready for the game's pipeline %llx.",
+                  static_cast<unsigned long long>(p.handle));
+    Log(reshade::log::level::info, text);
+    return;
+  }
+}
+
+// From OnDestroyPipeline (the game releases its pipelines once the GPU is done with them, so with them the copies).
+void ForgetAocPipeline(device* dev, pipeline p) {
+  const uint32_t used = g_aoc_count.load();
+  for (uint32_t s = 0; s < used; ++s) {
+    if (g_aoc[s].game.load() != p.handle) continue;
+    std::lock_guard lock(g_aoc_mutex);
+    if (g_aoc[s].game.load() != p.handle) continue;
+    const pipeline ours = {g_aoc[s].ours.exchange(0)};
+    g_aoc[s].game = 0;
+    if (ours != 0) dev->destroy_pipeline(ours);
+  }
+}
+
+// Writes `size` bytes at `offset` into the root constant buffer the game bound at register `reg` for the pixel shader
+// (an upload heap filled for this draw), before the GPU reads it.
+bool WritePixelShaderCbv(device* dev, const CmdData& data, uint32_t reg, uint32_t offset, const void* bytes,
+                         uint32_t size) {
+  auto* const descriptors = dev->get_private_data<p3rdlss::Descriptors>();
+  if (descriptors == nullptr) return false;
+  const std::vector<p3rdlss::Descriptors::ParamInfo> params = descriptors->Params(data.gfx_cbv_layout);
+  for (uint32_t i = 0; i < params.size() && i < data.gfx_cbvs.size(); ++i) {
+    const p3rdlss::Descriptors::ParamInfo& p = params[i];
+    if (p.ranges.size() != 1 || p.ranges[0].type != descriptor_type::constant_buffer ||
+        p.ranges[0].dx_register_index != reg || p.ranges[0].dx_register_space != 0 ||
+        p.ranges[0].visibility != shader_stage::pixel || data.gfx_cbvs[i].buffer == 0)
+      continue;
+    const buffer_range& range = data.gfx_cbvs[i];
+    const resource_desc desc = dev->get_resource_desc(range.buffer);
+    if (desc.type != resource_type::buffer || desc.heap != memory_heap::upload ||
+        range.offset + offset + size > desc.buffer.size)
+      return false;
+    void* mapped = nullptr;
+    if (!dev->map_buffer_region(range.buffer, range.offset + offset, size, map_access::write_only, &mapped) ||
+        mapped == nullptr)
+      return false;
+    std::memcpy(mapped, bytes, size);
+    dev->unmap_buffer_region(range.buffer);
+    return true;
+  }
+  return false;
+}
+
+// Development: the composite's G-buffer input (t0, GBufferB: the shading model IDs in .a) of a frame being dumped, as
+// <frame>_gbufferb_<w>x<h>.bin, 4 bytes a pixel. It is a pixel shader resource at the composite.
+void DevGBufferCopy(command_list* cmd) {
+  auto* const state = cmd->get_private_data<state_tracking>();
+  device* const dev = cmd->get_device();
+  auto* const descriptors = dev->get_private_data<p3rdlss::Descriptors>();
+  const Tables* const tables = state != nullptr ? GraphicsTables(*state) : nullptr;
+  if (tables == nullptr || descriptors == nullptr) return;
+  const resource gbuffer = BoundResource(dev, *descriptors, *tables, RegisterKind::kShaderResource, 0, shader_stage::pixel);
+  if (gbuffer == 0) return;
+  const resource_desc desc = dev->get_resource_desc(gbuffer);
+  if (desc.type != resource_type::texture_2d) return;
+  const uint32_t w = desc.texture.width, h = desc.texture.height;
+  const uint32_t row = (w + 63) / 64 * 64;  // 4 bytes a pixel: rows of a multiple of 256 bytes
+  const uint64_t size = uint64_t{row} * h * 4;
+  resource buffer = {0};
+  if (!dev->create_resource(resource_desc(size, memory_heap::readback, resource_usage::copy_dest), nullptr,
+                            resource_usage::copy_dest, &buffer))
+    return;
+  cmd->barrier(gbuffer, resource_usage::shader_resource, resource_usage::copy_source);
+  const subresource_box box = {0, 0, 0, w, h, 1};
+  cmd->copy_texture_to_buffer(gbuffer, 0, &box, buffer, 0, row, h);
+  cmd->barrier(gbuffer, resource_usage::copy_source, resource_usage::shader_resource);
+  DevFrame frame;
+  frame.frame = g_frame.load();
+  frame.copies.push_back({buffer, w, h, row, size, "gbufferb", 4});
+  std::lock_guard lock(g_dev_mutex);
+  g_dev_pending.push_back(std::move(frame));
+}
+
+// At a full-screen draw of a game composite pipeline: the add-on's copy in its place, with the mask of shading models
+// to skip written into the pass's $Globals.
+void AocDraw(command_list* cmd, uint32_t vertices, uint32_t instances) {
+  const uint32_t used = g_aoc_count.load(std::memory_order_relaxed);
+  if (used == 0 || vertices != 3 || instances != 1) return;
+  auto* const data = cmd->get_private_data<CmdData>();
+  if (data == nullptr) return;
+  pipeline ours = {0};
+  for (uint32_t s = 0; s < used; ++s)
+    if (g_aoc[s].game.load(std::memory_order_relaxed) == data->current.handle) ours = {g_aoc[s].ours.load()};
+  if (ours == 0) return;
+  g_aoc_frame = g_frame.load();
+  if (g_config.dev_dumps && g_dev_frames_left.load() > 0) DevGBufferCopy(cmd);
+  bool replaced = false;
+  if (g_aoc_on) {
+    const uint32_t skip = g_aoc_skip.load();
+    if (WritePixelShaderCbv(cmd->get_device(), *data, 0, 0, &skip, sizeof(skip))) {
+      cmd->bind_pipeline(pipeline_stage::all_graphics, ours);
+      replaced = true;
+    }
+  }
+  g_aoc_replaced = replaced;
+  if (!g_aoc_logged.exchange(true)) {
+    char text[160];
+    std::snprintf(text, sizeof(text),
+                  replaced ? "Ray traced AO: the add-on's composite runs in place of the game's (shading models "
+                             "skipped: 0x%04x)."
+                           : "Ray traced AO: the game's composite runs (the add-on's is off, or its constants could not "
+                             "be written; mask 0x%04x).",
+                  g_aoc_skip.load());
+    Log(reshade::log::level::info, text);
+  }
+}
+
 // The format that reads a depth texture's depth plane, or unknown.
 format DepthViewFormat(format f) {
   switch (format_to_typeless(f)) {
@@ -1800,13 +1991,14 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
   }
   if (g_config.dev_dumps && g_dev_frames_left.load() > 0) {
     const int32_t* const samples = g_taa_samples.load();
-    char json[768];
+    char json[896];
     std::snprintf(json, sizeof(json),
                   "{\"frame\": %llu, \"dispatch\": %llu, \"render\": [%u, %u], \"input\": [%u, %u], \"output\": [%u, %u], "
                   "\"jitter\": [%.6f, %.6f], \"pre_exposure\": %.6g, \"phases\": %d, \"reset\": %d, \"mode\": %d, "
                   "\"preset\": %d, \"taa_params\": [%.0f, %.0f, %.4f, %.4f], \"ssao_off\": %d, \"ssao_blue_noise\": %d, "
                   "\"ssao_blue\": %d, \"ssao_step\": %d, \"ssao_zeroed\": %d, \"stbn_frame\": %llu, "
-                  "\"rt\": [%d, %d, %d, %d, %d], \"rt_rays\": %u, \"rt_builds\": %u}",
+                  "\"rt\": [%d, %d, %d, %d, %d], \"rt_rays\": %u, \"rt_builds\": %u, "
+                  "\"aoc\": %d, \"aoc_replaced\": %d, \"aoskip\": %u}",
                   static_cast<unsigned long long>(frame), static_cast<unsigned long long>(dispatch), render_width,
                   render_height, in_width, in_height, width, height, jitter_x, jitter_y, c.pre_exposure,
                   samples != nullptr ? samples[1] : -1, in.reset ? 1 : 0, g_config.mode, g_config.preset,
@@ -1815,7 +2007,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
                   g_ao_zeroed.load() ? 1 : 0,
                   static_cast<unsigned long long>(g_noise_written.load()), g_rt_modes[0].load(), g_rt_modes[1].load(),
                   g_rt_modes[2].load(), g_rt_modes[3].load(), g_rt_modes[4].load(), g_rt_rays_last.load(),
-                  g_rt_builds_last.load());
+                  g_rt_builds_last.load(), g_aoc_on.load() ? 1 : 0, g_aoc_replaced.load() ? 1 : 0, g_aoc_skip.load());
     DevDumpFrame(cmd_list, color, render_width, render_height, output, width, height, json);
   }
   g_last_dlss_frame = frame;
@@ -2522,6 +2714,33 @@ void OnOverlay(effect_runtime*) {
     ImGui::Text("Last frame: %u ray dispatches (the last %ux%u), %u acceleration structure builds (%u top level)",
                 g_rt_rays_last.load(), g_rt_ray_width.load(), g_rt_ray_height.load(), g_rt_builds_last.load(),
                 g_rt_top_last.load());
+    bool aoc_on = g_aoc_on;
+    if (ImGui::Checkbox("The add-on's RT AO composite (skips shading models, clamps)", &aoc_on)) {
+      g_aoc_on = aoc_on;
+      Log(reshade::log::level::info, aoc_on ? "Development: the add-on's RT AO composite."
+                                            : "Development: the game's RT AO composite.");
+    }
+    if (g_aoc_count.load() == 0)
+      ImGui::TextUnformatted("RT AO composite: the game has not made its pipeline yet (RT AO not on so far)");
+    else if (g_aoc_frame.load() + 2 >= g_frame.load())
+      ImGui::Text("RT AO composite: %s", g_aoc_replaced ? "the add-on's" : "the game's");
+    else
+      ImGui::TextUnformatted("RT AO composite: not drawn this frame (RT AO off)");
+    ImGui::TextUnformatted("Skip shading models (0 unlit is always skipped):");
+    uint32_t skip = g_aoc_skip;
+    for (int id = 1; id < 16; ++id) {
+      if (id != 1 && id != 9) ImGui::SameLine();
+      bool on = ((skip >> id) & 1u) != 0;
+      char label[16];
+      std::snprintf(label, sizeof(label), "%d##aoc", id);
+      if (ImGui::Checkbox(label, &on)) {
+        skip = on ? (skip | (1u << id)) : (skip & ~(1u << id));
+        g_aoc_skip = skip;
+        char text[80];
+        std::snprintf(text, sizeof(text), "Development: RT AO skips shading models 0x%04x.", skip);
+        Log(reshade::log::level::info, text);
+      }
+    }
   }
   if (g_corner_jitter_frames.load() != 0)
     ImGui::TextWrapped("Jitter stuck at the pixel's corner in %llu frames (the engine's sample index wrapped: more "

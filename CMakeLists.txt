@@ -89,3 +89,7 @@ add_library(Persona3ReloadHudFix SHARED src/hud_fix/addon.cpp ${CMAKE_BINARY_DIR
             ${HUD_SHADER_HEADERS})
 target_include_directories(Persona3ReloadHudFix PRIVATE third_party/reshade third_party/imgui ${SHADER_DIR})
 set_target_properties(Persona3ReloadHudFix PROPERTIES SUFFIX ".addon64")
+
+# The DLSS add-on's stand-in for the game's ray traced AO composite pixel shader (DXIL, like the game's).
+dxil_shader(kRtAoCompositePs rt_ao_composite.hlsl ps_6_0 main)
+target_sources(Persona3ReloadDLSS PRIVATE ${SHADER_DIR}/kRtAoCompositePs.h)
