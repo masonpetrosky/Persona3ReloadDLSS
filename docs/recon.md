@@ -304,3 +304,12 @@ shaders, DLSS's input and output, the SSAO pass's output, a one-frame pass trace
   character's shadow "way more defined"; only one shadow of him shows although the 19 local lights' shadows are traced
   too (faint around him). Setting `RayTracedShadows` (off by default). Many shadowed lights at a fixed cost is what
   Unreal 5.5's MegaLights does; it is part of UE5's renderer and cannot be moved into this game.
+- `r.RayTracing.Reflections` and `.AmbientOcclusion` are `FAutoConsoleVariableRef<int32>` (the int the engine reads,
+  `lea r8` of it before the name's load, then `call [rax+0x38]`); the add-on finds them since bfdeaa6. Both are 0 at
+  startup; loading Paulownia Mall the game sets the reflections to 1. Second session there (23:14, Performance, ray traced
+  shadows and translucency on through the settings; `captures/shots/2026-11-03-rt2`; each state kept the one before):
+  the game's state 114.3 fps (GPU busy 8.53 ms); reflections off (screen space instead) 128.2 fps (7.53 ms), so the
+  game's ray traced reflections cost 1.0 ms; plus ray traced AO 118.4 fps (8.22 ms, +0.7); plus ray traced GI 71.1 fps
+  (13.86 ms, +5.6); the game's state again 112.8 fps (8.61 ms). Ray traced AO and GI break the characters' toon
+  shading: with AO, bright rims on Junpei's cap and coat edges and a dark blotchy face; with GI, his coat and the
+  protagonist glow orange-gold. No settings for those two.
