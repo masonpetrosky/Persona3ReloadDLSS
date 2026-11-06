@@ -37,6 +37,9 @@ Using it
     corners under DLSS; this replaces it with blue noise that changes every frame.
   - Ray-traced shadows: off by default. The game has ray tracing on but leaves its shadows off; this turns them on
     for sharper, more defined shadows, at about 1.5 ms a frame (more at higher render scales). Needs an RTX card.
+  - Ray-traced AO: off by default. Ambient occlusion from the game's ray tracing instead of SSAO, deeper in
+    corners and creases, at about 0.8 ms a frame. The characters keep a share of it (RayTracedAOCharacters, 0.35),
+    as the game's toon shading only works with SSAO's range. Needs an RTX card.
   - Ray-traced translucency: off by default. Glass and other see-through surfaces from the game's ray tracing,
     with ray-traced reflections and refraction, at about 0.6 ms a frame. Needs an RTX card.
 - ReShade.log in P3R\Binaries\Win64 has the add-on's messages, prefixed [P3RDLSS].

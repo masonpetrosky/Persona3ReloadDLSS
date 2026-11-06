@@ -136,6 +136,7 @@ struct __declspec(uuid("6d2f8a41-93c7-4e5b-a0d6-1f4b7c9e2a58")) CmdData {
   resource aoc_after = {0};
   uint64_t aoc_after_frame = 0;
   bool in_render_pass = false;  // between the game's BeginRenderPass and EndRenderPass (no dispatches of ours there)
+  bool ao_restore_next = false;  // the game's character pass was this list's last draw: the AO goes back (AoRestore)
 };
 
 // --- Settings (Persona3ReloadDLSS.ini next to the add-on) ------------------------------------------------------
@@ -174,6 +175,12 @@ struct Config {
   // Shadows from the game's ray tracing instead of its shadow maps: r.RayTracing.Shadows held at 1 (the game keeps
   // its ray tracing on but this at 0).
   std::atomic<bool> rt_shadows{false};
+  // The same for ambient occlusion (r.RayTracing.AmbientOcclusion held at 1; the game leaves it at 0).
+  std::atomic<bool> rt_ao{false};
+  // The share of the ray traced occlusion the characters (and the other movable objects) keep, 0 to 0.5: the game's
+  // character pass divides their color by the square root of the AO, made for SSAO's 0.5 to 1 (AoFix below). 0.35
+  // matches SSAO's strength on them in Paulownia Mall.
+  std::atomic<float> rt_ao_characters{0.35f};
   // The same for translucency (r.RayTracing.Translucency held at 1; the game's -1 leaves it to the post process).
   std::atomic<bool> rt_translucency{false};
   // Development: frame and shader dumps for offline analysis (DevDump below), read at load.
@@ -294,6 +301,7 @@ constexpr const wchar_t* kRtVariables[kRtCount] = {L"r.RayTracing.Reflections", 
 constexpr const char* kRtLabels[kRtCount] = {"RT reflections", "RT ambient occlusion", "RT shadows",
                                              "RT global illumination", "RT translucency"};
 constexpr const char* kRtKeys[kRtCount] = {"refl", "ao", "shadows", "gi", "transl"};
+constexpr int kRtAo = 1;            // r.RayTracing.AmbientOcclusion, also the RayTracedAO setting
 constexpr int kRtShadows = 2;       // r.RayTracing.Shadows, also the RayTracedShadows setting
 constexpr int kRtTranslucency = 4;  // r.RayTracing.Translucency, also the RayTracedTranslucency setting
 EngineVariable<int32_t> g_rt_vars[kRtCount];
@@ -302,19 +310,24 @@ std::atomic<uint32_t> g_rt_rays_now{0}, g_rt_builds_now{0}, g_rt_top_now{0};
 std::atomic<uint32_t> g_rt_rays_last{0}, g_rt_builds_last{0}, g_rt_top_last{0};
 std::atomic<uint32_t> g_rt_ray_width{0}, g_rt_ray_height{0};  // the last ray dispatch's size
 std::atomic<bool> g_rt_rays_logged{false};
-// Development: the add-on's AO composite (AocDraw below): on, the shading models it skips (bit n: shading model n gets
-// no AO; every lit pixel in the game is default lit, 1), and a test of GBufferB.a's upper flag bits (bits 8-15: the
-// flags to test, bits 0-7: the value that skips a pixel; 0x4000 skips pixels without flag 0x40, the characters and
-// other movable objects). The defaults skip nothing but unlit pixels and test no flags: the game's composite, clamped.
+// Development: the add-on's AO composite in place of the game's (AocDraw below; off unless dev\rt.txt or the overlay
+// turns it on): the shading models it skips (bit n: shading model n gets no AO; every lit pixel in the game is default
+// lit, 1), and a test of GBufferB.a's upper flag bits (bits 8-15: the flags to test, bits 0-7: the value that skips a
+// pixel; 0x4000 skips pixels without flag 0x40, the characters and other movable objects).
 constexpr uint32_t kAocSkipDefault = 0, kAocFlagsDefault = 0;
-std::atomic<bool> g_aoc_on{true};
+std::atomic<bool> g_aoc_on{false};
 std::atomic<uint32_t> g_aoc_skip{kAocSkipDefault};
 std::atomic<uint32_t> g_aoc_flags{kAocFlagsDefault};
 std::atomic<uint64_t> g_aoc_mask{0};  // the AO texture the composite read last (its t1), for the pass trace
-// Development: correct the ray traced AO texture itself before the composite (AoFix): clamped to 0..1, and 1 on the
-// pixels the same control word skips, for the composite and every later pass that reads it.
-std::atomic<bool> g_aofix_on{false};
+// Whenever the frame's AO is the ray traced one (RayTracedAO, or anything else that turns it on), AoFix corrects that
+// texture in place right before the game's composite reads it: clamped to 0..1, and on the characters (pixels without
+// GBufferB flag 0x40) only RayTracedAOCharacters of the occlusion, so the game's character pass, which divides their
+// color by the square root of the AO, stays within SSAO's range. The original goes back after the character pass
+// (AoRestore), as the texture is also the AO denoiser's history for the next frame. Off for development only.
+constexpr uint32_t kAoFixControl = 0x4000u << 16;  // rt_ao_fix.hlsl: the pixels without flag 0x40
+std::atomic<bool> g_aofix_on{true};
 std::atomic<bool> g_aofix_ran{false};  // it ran at the last composite draw
+std::atomic<int> g_ao_restore_armed{0};  // command lists whose next command puts the AO texture back
 std::atomic<bool> g_dev_no_ssao{false};
 
 p3rdlss::Reflex g_reflex;  // started by the NVIDIA thread; g_reflex_ready once it has run
@@ -429,6 +442,8 @@ void LoadConfig() {
   g_config.dev_dumps = ReadInt(L"DevDumps", 0) != 0;
   g_config.ssao_blue_noise = ReadInt(L"SsaoBlueNoise", 1) != 0;
   g_config.rt_shadows = ReadInt(L"RayTracedShadows", 0) != 0;
+  g_config.rt_ao = ReadInt(L"RayTracedAO", 0) != 0;
+  g_config.rt_ao_characters = std::clamp(ReadFloat(L"RayTracedAOCharacters", 0.35f), 0.0f, 0.5f);
   g_config.rt_translucency = ReadInt(L"RayTracedTranslucency", 0) != 0;
   g_config.game_exposure = ReadInt(L"GameExposure", 1) != 0;
   g_config.motion_mode = std::clamp(ReadInt(L"MotionVectors", 0), 0, 2);
@@ -448,6 +463,8 @@ void SaveConfig() {
   WriteInt(L"MotionVectors", g_config.motion_mode);
   WriteInt(L"SsaoBlueNoise", g_config.ssao_blue_noise);
   WriteInt(L"RayTracedShadows", g_config.rt_shadows);
+  WriteInt(L"RayTracedAO", g_config.rt_ao);
+  WriteFloat(L"RayTracedAOCharacters", g_config.rt_ao_characters);
   WriteInt(L"RayTracedTranslucency", g_config.rt_translucency);
   for (const wchar_t* const test_key : {L"SsaoNoise", L"SsaoNoiseFix"})  // test builds' keys
     WritePrivateProfileStringW(L"Persona3ReloadDLSS", test_key, nullptr, g_ini_path.c_str());
@@ -650,7 +667,10 @@ void AocPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipe
                  pipeline p);                                                                  // below
 void ForgetAocPipeline(device* dev, pipeline p);                                               // below
 std::string DevAoBindings(command_list* cmd, bool compute);                                    // below
-bool AoFix(command_list* cmd, CmdData& data, resource gbuffer, resource mask, uint32_t control);  // below
+bool AoFix(command_list* cmd, CmdData& data, resource gbuffer, resource mask, uint32_t control,
+           float share);                                                                       // below
+void AoRestoreAtNextCommand(command_list* cmd);                                                // below
+void AoCharacterPassDraw(command_list* cmd);                                                   // below
 
 // A trace of one frame's passes (dev\trace.txt arms it for the next frame; dev\trace_<frame>.txt): every draw and
 // dispatch with its pipeline's shaders, render targets (format, size) and root constant buffers; for dispatches and
@@ -717,6 +737,7 @@ void DevTrace(command_list* cmd, const char* kind, uint32_t a, uint32_t b, uint3
 bool OnDevDraw(command_list* cmd, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) {
   DevAoCopy(cmd);
   AocDraw(cmd, vertices, instances);
+  AoCharacterPassDraw(cmd);
   SsaoDraw(cmd, vertices, instances);
   if (g_config.dev_dumps) DevTrace(cmd, "draw", vertices, instances, 0);
   return false;
@@ -724,6 +745,7 @@ bool OnDevDraw(command_list* cmd, uint32_t vertices, uint32_t instances, uint32_
 bool OnDevDrawIndexed(command_list* cmd, uint32_t indices, uint32_t instances, uint32_t, int32_t, uint32_t) {
   DevAoCopy(cmd);
   AocDraw(cmd, indices, instances);  // the composite is an indexed full-screen triangle
+  AoCharacterPassDraw(cmd);          // and so is the character pass
   SsaoDraw(cmd, indices, instances);  // the SSAO pass is an indexed full-screen triangle
   if (g_config.dev_dumps) DevTrace(cmd, "draw", indices, instances, 1);
   return false;
@@ -802,10 +824,10 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
       fs::remove(trigger, error);
       if (std::strstr(text, "game") != nullptr) {  // and the AO switches below back to their defaults
         for (auto& mode : g_rt_modes) mode = -1;
-        g_aoc_on = true;
+        g_aoc_on = false;
         g_aoc_skip = kAocSkipDefault;
         g_aoc_flags = kAocFlagsDefault;
-        g_aofix_on = false;
+        g_aofix_on = true;
       }
       for (int i = 0; i < kRtCount; ++i) {
         const std::string key = std::string(kRtKeys[i]) + "=";
@@ -818,12 +840,16 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
       if (const char* const at = std::strstr(text, "aoflags="))
         g_aoc_flags = static_cast<uint32_t>(std::strtoul(at + 8, nullptr, 0)) & 0xF0F0u;
       if (const char* const at = std::strstr(text, "aofix=")) g_aofix_on = std::atoi(at + 6) != 0;
+      if (const char* const at = std::strstr(text, "aochars="))  // RayTracedAOCharacters until the next start
+        g_config.rt_ao_characters = std::clamp(static_cast<float>(std::atof(at + 8)), 0.0f, 0.5f);
       std::string modes;
       for (int i = 0; i < kRtCount; ++i)
         modes += std::string(i ? ", " : "") + kRtKeys[i] + " " + std::to_string(g_rt_modes[i].load());
-      char aoc[128];
-      std::snprintf(aoc, sizeof(aoc), ", the add-on's AO composite %s, skipping 0x%04x, flag test 0x%04x, AO fix %s",
-                    g_aoc_on ? "on" : "off", g_aoc_skip.load(), g_aoc_flags.load(), g_aofix_on ? "on" : "off");
+      char aoc[160];
+      std::snprintf(aoc, sizeof(aoc),
+                    ", the add-on's AO composite %s, skipping 0x%04x, flag test 0x%04x, AO fix %s, characters %.2f",
+                    g_aoc_on ? "on" : "off", g_aoc_skip.load(), g_aoc_flags.load(), g_aofix_on ? "on" : "off",
+                    g_config.rt_ao_characters.load());
       Log(reshade::log::level::info, "Development: ray tracing " + modes + aoc + " (dev\\rt.txt).");
     }
   }
@@ -1503,6 +1529,7 @@ void DevTextureCopy(command_list* cmd, resource texture, resource_usage state, u
 // <frame>_ao_<w>x<h>.bin (one byte a pixel), and the AO composite's target after the composite as
 // <frame>_afteraoc_<w>x<h>.bin.
 void DevAoCopy(command_list* cmd) {
+  if (g_ao_restore_armed.load(std::memory_order_relaxed) != 0) AoRestoreAtNextCommand(cmd);
   if (g_dev_ao_waiting.load(std::memory_order_relaxed) == 0) return;
   auto* const data = cmd->get_private_data<CmdData>();
   if (data == nullptr) return;
@@ -1523,6 +1550,10 @@ void DevAoCopy(command_list* cmd) {
 void ForgetAoCopy(command_list* cmd_list) {
   auto* const data = cmd_list->get_private_data<CmdData>();
   if (data == nullptr) return;
+  if (data->ao_restore_next) {
+    data->ao_restore_next = false;
+    --g_ao_restore_armed;
+  }
   if (data->ao_dump != 0) {
     data->ao_dump = {0};
     --g_dev_ao_waiting;
@@ -1558,15 +1589,62 @@ std::mutex g_aoc_mutex;                  // their creation and destruction
 std::atomic<uint64_t> g_aoc_frame{0};    // g_frame at the last composite draw seen
 std::atomic<bool> g_aoc_replaced{false};  // the add-on's composite ran at that draw
 std::atomic<bool> g_aoc_logged{false};
-std::atomic<uint64_t> g_aoc_mask_logged{0};
+std::atomic<uint64_t> g_aoc_mask_logged{0};  // the AO texture's size and format, as last logged
 
-// From OnInitPipeline: a copy of the game's composite pipeline with the add-on's pixel shader.
+// The game's character pass (pixel shader 0ce72bea..., a full-screen triangle after the lights and the reflections):
+// on the pixels of its characters (custom stencil 1 to 5 where the custom depth is the scene's) it divides the color by
+// the square root of the AO (at least 1e-4) and draws the toon outline. The last reader of the AO texture in a frame.
+constexpr Digest kCharacterPassDigest = {0x0c, 0xe7, 0x2b, 0xea, 0x24, 0x72, 0x95, 0x54,
+                                         0xf6, 0x39, 0xb2, 0x78, 0xc4, 0x63, 0xb5, 0xde};
+std::array<std::atomic<uint64_t>, kAocSlots> g_charpass;  // its pipelines
+std::atomic<uint32_t> g_charpass_count{0};
+
+// The ray traced AO texture as the denoiser made it, copied at the composite before AoFix changes it, and copied back
+// after the character pass (AoRestore): the texture is also the denoiser's history for the next frame, which would
+// otherwise drift toward no occlusion on the characters. One copy per size and format (the dorm's planar reflection
+// renders the scene a second time at another size). Ours, kept in copy_source between uses.
+struct AoBackupTexture {
+  resource res = {0};
+  uint32_t width = 0, height = 0;
+  format fmt = format::unknown;
+  uint64_t used = 0;  // g_frame when last used
+};
+std::mutex g_ao_backup_mutex;
+std::array<AoBackupTexture, 2> g_ao_backups;
+std::atomic<uint64_t> g_ao_restore{0};    // the AO texture to put back, 0 for none
+std::atomic<uint64_t> g_ao_restore_from{0};  // its copy
+std::atomic<uint64_t> g_ao_restored_after{0}, g_ao_restored_at_taa{0}, g_ao_restore_missed{0};  // counts
+
+// From OnInitPipeline: the game's character pass pipelines noted, and a copy of the game's composite pipeline with the
+// add-on's pixel shader (development).
 void AocPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* subobjects, pipeline p) {
   for (uint32_t i = 0; i < count; ++i) {
     if (subobjects[i].type != pipeline_subobject_type::pixel_shader || subobjects[i].data == nullptr) continue;
     Digest digest = {};
-    if (!DxilDigest(static_cast<const shader_desc*>(subobjects[i].data), &digest) || digest != kRtAoCompositeDigest)
+    if (!DxilDigest(static_cast<const shader_desc*>(subobjects[i].data), &digest)) return;
+    if (digest == kCharacterPassDigest) {
+      std::lock_guard lock(g_aoc_mutex);
+      const uint32_t used = g_charpass_count.load();
+      uint32_t slot = used < kAocSlots ? used : kAocSlots;
+      for (uint32_t s = 0; s < used; ++s) {
+        if (g_charpass[s].load() == 0) {
+          slot = s;
+          break;
+        }
+      }
+      if (slot == kAocSlots) {
+        Log(reshade::log::level::warning, "Ray traced AO: no slot left for another character pass pipeline.");
+        return;
+      }
+      g_charpass[slot] = p.handle;
+      if (slot == used) g_charpass_count = used + 1;
+      char text[120];
+      std::snprintf(text, sizeof(text), "Ray traced AO: the game's character pass is pipeline %llx.",
+                    static_cast<unsigned long long>(p.handle));
+      Log(reshade::log::level::info, text);
       return;
+    }
+    if (digest != kRtAoCompositeDigest) return;
     std::vector<pipeline_subobject> objects(subobjects, subobjects + count);
     shader_desc ps = {};
     ps.code = kRtAoCompositePs;
@@ -1627,6 +1705,92 @@ void ForgetAocPipeline(device* dev, pipeline p) {
     g_aoc[s].game = 0;
     if (ours != 0) dev->destroy_pipeline(ours);
   }
+  const uint32_t passes = g_charpass_count.load();
+  for (uint32_t s = 0; s < passes; ++s) {
+    uint64_t handle = p.handle;
+    g_charpass[s].compare_exchange_strong(handle, 0);
+  }
+}
+
+bool IsCharacterPass(pipeline p) {
+  const uint32_t used = g_charpass_count.load(std::memory_order_relaxed);
+  for (uint32_t s = 0; s < used; ++s)
+    if (g_charpass[s].load(std::memory_order_relaxed) == p.handle) return true;
+  return false;
+}
+
+// Copies the ray traced AO texture `mask` (a pixel shader resource at the composite) into a backup of its size and
+// format, for AoRestore. False when there is no backup.
+bool AoBackup(command_list* cmd, resource mask) {
+  device* const dev = cmd->get_device();
+  const resource_desc md = dev->get_resource_desc(mask);
+  const uint64_t frame = g_frame.load();
+  std::lock_guard lock(g_ao_backup_mutex);
+  AoBackupTexture* slot = nullptr;
+  for (AoBackupTexture& b : g_ao_backups)
+    if (b.res != 0 && b.width == md.texture.width && b.height == md.texture.height && b.fmt == md.texture.format)
+      slot = &b;
+  if (slot == nullptr) {  // a new size or format: the copy used least recently makes way
+    slot = &g_ao_backups[0];
+    for (AoBackupTexture& b : g_ao_backups)
+      if (b.used < slot->used) slot = &b;
+    if (slot->res != 0) {
+      std::lock_guard dlss_lock(g_dlss_mutex);
+      g_retired.push_back({slot->res, {0}, frame});  // the GPU may still copy from it
+    }
+    *slot = AoBackupTexture();
+    resource_desc desc = md;
+    desc.heap = memory_heap::default_;
+    desc.usage = resource_usage::copy_source | resource_usage::copy_dest;
+    desc.flags = resource_flags::none;
+    if (!dev->create_resource(desc, nullptr, resource_usage::copy_source, &slot->res)) {
+      slot->res = {0};
+      return false;
+    }
+    dev->set_resource_name(slot->res, "Persona3ReloadDLSS ray traced AO backup");
+    slot->width = md.texture.width;
+    slot->height = md.texture.height;
+    slot->fmt = md.texture.format;
+  }
+  slot->used = frame;
+  cmd->barrier(slot->res, resource_usage::copy_source, resource_usage::copy_dest);
+  cmd->barrier(mask, resource_usage::shader_resource, resource_usage::copy_source);
+  cmd->copy_resource(mask, slot->res);
+  cmd->barrier(mask, resource_usage::copy_source, resource_usage::shader_resource);
+  cmd->barrier(slot->res, resource_usage::copy_dest, resource_usage::copy_source);
+  g_ao_restore_from = slot->res.handle;
+  return true;
+}
+
+// Puts the AO texture AoFix changed back from its backup (it is a pixel shader resource after its last reader).
+bool AoRestore(command_list* cmd) {
+  std::lock_guard lock(g_ao_backup_mutex);
+  const uint64_t target = g_ao_restore.exchange(0);
+  const uint64_t from = g_ao_restore_from.load();
+  if (target == 0 || from == 0) return false;
+  const resource ao = {target}, backup = {from};
+  cmd->barrier(ao, resource_usage::shader_resource, resource_usage::copy_dest);
+  cmd->copy_resource(backup, ao);
+  cmd->barrier(ao, resource_usage::copy_dest, resource_usage::shader_resource);
+  return true;
+}
+
+// At a draw: the character pass marks its command list, whose next command puts the AO texture back.
+void AoCharacterPassDraw(command_list* cmd) {
+  if (g_ao_restore.load(std::memory_order_relaxed) == 0) return;
+  auto* const data = cmd->get_private_data<CmdData>();
+  if (data == nullptr || data->ao_restore_next || !IsCharacterPass(data->current)) return;
+  data->ao_restore_next = true;
+  ++g_ao_restore_armed;
+}
+
+// From DevAoCopy, at the command after the character pass's draw.
+void AoRestoreAtNextCommand(command_list* cmd) {
+  auto* const data = cmd->get_private_data<CmdData>();
+  if (data == nullptr || !data->ao_restore_next) return;
+  data->ao_restore_next = false;
+  --g_ao_restore_armed;
+  if (AoRestore(cmd)) ++g_ao_restored_after;
 }
 
 // Writes `size` bytes at `offset` into the root constant buffer the game bound at register `reg` for the pixel shader
@@ -1710,6 +1874,8 @@ void AocDraw(command_list* cmd, uint32_t vertices, uint32_t instances) {
     if (g_aoc[s].game.load(std::memory_order_relaxed) == data->current.handle) ours = {g_aoc[s].ours.load()};
   if (ours == 0) return;
   g_aoc_frame = g_frame.load();
+  // A texture to put back still, from an earlier composite: neither the character pass nor the TAA came after it.
+  if (g_ao_restore.exchange(0) != 0) ++g_ao_restore_missed;
   const uint32_t control = (g_aoc_skip.load() & 0xFFFEu) | (g_aoc_flags.load() << 16);
   bool fixed = false;
   if (g_config.dev_dumps || g_aofix_on) {
@@ -1723,22 +1889,32 @@ void AocDraw(command_list* cmd, uint32_t vertices, uint32_t instances) {
       const resource mask = BoundResource(dev, *descriptors, *tables, RegisterKind::kShaderResource, 1, shader_stage::pixel);
       g_aoc_mask = mask.handle;
       const resource_desc md = mask != 0 ? dev->get_resource_desc(mask) : resource_desc();
-      if (mask != 0 && g_aoc_mask_logged.exchange(mask.handle) != mask.handle) {
+      // Logged when its size or format changes (the ray traced AO alternates between two textures every frame).
+      const uint64_t key = (uint64_t{md.texture.width} << 40) | (uint64_t{md.texture.height} << 16) |
+                           static_cast<uint64_t>(md.texture.format);
+      if (mask != 0 && g_aoc_mask_logged.exchange(key) != key) {
         char text[160];
-        std::snprintf(text, sizeof(text), "Development: the AO composite reads AO texture %llx (%ux%u, format %u).",
-                      static_cast<unsigned long long>(mask.handle), md.texture.width, md.texture.height,
-                      static_cast<uint32_t>(md.texture.format));
+        std::snprintf(text, sizeof(text), "Ray traced AO: the AO composite reads a %ux%u texture of format %u.",
+                      md.texture.width, md.texture.height, static_cast<uint32_t>(md.texture.format));
         Log(reshade::log::level::info, text);
       }
       if (g_config.dev_dumps && g_dev_frames_left.load() > 0) DevCompositeCopies(cmd, *data, gbuffer, mask);
       // The ray traced AO only: SSAO's texture is R8.
       const bool ssao = format_to_typeless(md.texture.format) == format::r8_typeless;
-      if (g_aofix_on && gbuffer != 0 && mask != 0 && !ssao) fixed = AoFix(cmd, *data, gbuffer, mask, control);
+      if (g_aofix_on && gbuffer != 0 && mask != 0 && !ssao && AoBackup(cmd, mask)) {
+        fixed = AoFix(cmd, *data, gbuffer, mask, kAoFixControl, g_config.rt_ao_characters.load());
+        if (fixed) g_ao_restore = mask.handle;
+      }
     }
   }
-  if (fixed != g_aofix_ran.exchange(fixed))
-    Log(reshade::log::level::info, fixed ? "Ray traced AO fix: runs before the composite."
-                                         : "Ray traced AO fix: not running.");
+  if (fixed != g_aofix_ran.exchange(fixed)) {
+    char text[160];
+    std::snprintf(text, sizeof(text),
+                  fixed ? "Ray traced AO fix: runs before the composite (the characters keep %.2f of the occlusion)."
+                        : "Ray traced AO fix: not running.",
+                  g_config.rt_ao_characters.load());
+    Log(reshade::log::level::info, text);
+  }
   bool replaced = false;
   if (g_aoc_on) {
     if (WritePixelShaderCbv(cmd->get_device(), *data, 0, 0, &control, sizeof(control))) {
@@ -1974,18 +2150,18 @@ void RestoreState(command_list* cmd_list, const CmdData& data, bool graphics_fir
 // rt_ao_fix.hlsl's root constants (b0).
 struct AoFixConstants {
   uint32_t control;
-  uint32_t unused;
+  float share;
   uint32_t ao_size[2];
   float gbuffer_scale[2];
   float padding[2];
 };
 static_assert(sizeof(AoFixConstants) == 8 * 4);
 
-// Development: at the AO composite's draw, before it reads the ray traced AO texture `mask` (a pixel shader resource
-// there, as GBufferB `gbuffer` is), corrects that texture in place with rt_ao_fix.hlsl, then puts the game's state back
+// At the AO composite's draw, before it reads the ray traced AO texture `mask` (a pixel shader resource there, as
+// GBufferB `gbuffer` is), corrects that texture in place with rt_ao_fix.hlsl, then puts the game's state back
 // (RestoreState: heaps, root signatures, tables, the compute root constant buffers and the composite's pipeline; the
 // graphics root constant buffers again too). False when it did not run.
-bool AoFix(command_list* cmd, CmdData& data, resource gbuffer, resource mask, uint32_t control) {
+bool AoFix(command_list* cmd, CmdData& data, resource gbuffer, resource mask, uint32_t control, float share) {
   static std::atomic<bool> logged_why{false};
   const auto fail = [](const char* why) {
     if (!logged_why.exchange(true)) Log(reshade::log::level::warning, std::string("Ray traced AO fix: ") + why + ".");
@@ -2024,6 +2200,7 @@ bool AoFix(command_list* cmd, CmdData& data, resource gbuffer, resource mask, ui
   if (srv == 0 || uav == 0) return fail("could not make views of the G-buffer or the AO texture");
   AoFixConstants c = {};
   c.control = control;
+  c.share = share;
   c.ao_size[0] = md.texture.width;
   c.ao_size[1] = md.texture.height;
   c.gbuffer_scale[0] = static_cast<float>(gd.texture.width) / static_cast<float>(md.texture.width);
@@ -2193,7 +2370,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
   }
   if (g_config.dev_dumps && g_dev_frames_left.load() > 0) {
     const int32_t* const samples = g_taa_samples.load();
-    char json[896];
+    char json[1152];
     std::snprintf(json, sizeof(json),
                   "{\"frame\": %llu, \"dispatch\": %llu, \"render\": [%u, %u], \"input\": [%u, %u], \"output\": [%u, %u], "
                   "\"jitter\": [%.6f, %.6f], \"pre_exposure\": %.6g, \"phases\": %d, \"reset\": %d, \"mode\": %d, "
@@ -2201,7 +2378,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
                   "\"ssao_blue\": %d, \"ssao_step\": %d, \"ssao_zeroed\": %d, \"stbn_frame\": %llu, "
                   "\"rt\": [%d, %d, %d, %d, %d], \"rt_rays\": %u, \"rt_builds\": %u, "
                   "\"aoc\": %d, \"aoc_replaced\": %d, \"aoskip\": %u, \"aoflags\": %u, \"aofix\": %d, "
-                  "\"aofix_ran\": %d}",
+                  "\"aofix_ran\": %d, \"aochars\": %.2f, \"ao_restored\": [%llu, %llu, %llu]}",
                   static_cast<unsigned long long>(frame), static_cast<unsigned long long>(dispatch), render_width,
                   render_height, in_width, in_height, width, height, jitter_x, jitter_y, c.pre_exposure,
                   samples != nullptr ? samples[1] : -1, in.reset ? 1 : 0, g_config.mode, g_config.preset,
@@ -2211,7 +2388,10 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
                   static_cast<unsigned long long>(g_noise_written.load()), g_rt_modes[0].load(), g_rt_modes[1].load(),
                   g_rt_modes[2].load(), g_rt_modes[3].load(), g_rt_modes[4].load(), g_rt_rays_last.load(),
                   g_rt_builds_last.load(), g_aoc_on.load() ? 1 : 0, g_aoc_replaced.load() ? 1 : 0, g_aoc_skip.load(),
-                  g_aoc_flags.load(), g_aofix_on.load() ? 1 : 0, g_aofix_ran.load() ? 1 : 0);
+                  g_aoc_flags.load(), g_aofix_on.load() ? 1 : 0, g_aofix_ran.load() ? 1 : 0,
+                  g_config.rt_ao_characters.load(), static_cast<unsigned long long>(g_ao_restored_after.load()),
+                  static_cast<unsigned long long>(g_ao_restored_at_taa.load()),
+                  static_cast<unsigned long long>(g_ao_restore_missed.load()));
     DevDumpFrame(cmd_list, color, render_width, render_height, output, width, height, json);
   }
   g_last_dlss_frame = frame;
@@ -2347,6 +2527,8 @@ bool OnDispatch(command_list* cmd_list, uint32_t gx, uint32_t gy, uint32_t gz) {
   if (g_config.dev_dumps) DevTrace(cmd_list, "dispatch", gx, gy, gz);
   if (data->taa_like) LogTaaPass(cmd_list, *data, gx, gy, gz);
   if (data->taa == kNotTaa) return false;
+  // The ray traced AO texture back, if the character pass did not come after the composite (outside g_dlss_mutex).
+  if (g_ao_restore.load() != 0 && AoRestore(cmd_list)) ++g_ao_restored_at_taa;
   if (!ReplaceTaa(cmd_list, *data)) return false;
   if (g_last_permutation.exchange(data->taa) != data->taa)
     Log(reshade::log::level::info,
@@ -2563,6 +2745,15 @@ void OnDestroyDevice(device* dev) {
     g_aofix_layout = {0};
   }
   {
+    std::lock_guard backup_lock(g_ao_backup_mutex);
+    for (AoBackupTexture& b : g_ao_backups) {
+      if (b.res != 0) dev->destroy_resource(b.res);
+      b = AoBackupTexture();
+    }
+    g_ao_restore = 0;
+    g_ao_restore_from = 0;
+  }
+  {
     std::lock_guard view_lock(g_view_mutex);
     for (const auto& [res, view] : g_views) dev->destroy_resource_view(view);
     g_views.clear();
@@ -2591,6 +2782,7 @@ void ApplyEngineVariables() {
   for (int i = 0; i < kRtCount; ++i) {
     int mode = g_rt_modes[i];  // development: the overlay's or dev\rt.txt's switch, -1 for none
     if (mode < 0 && i == kRtShadows && g_config.rt_shadows) mode = 1;
+    if (mode < 0 && i == kRtAo && g_config.rt_ao) mode = 1;
     if (mode < 0 && i == kRtTranslucency && g_config.rt_translucency) mode = 1;
     static bool overridden[kRtCount] = {};
     if ((mode >= 0) != overridden[i] && g_rt_vars[i].values.load() != nullptr) {
@@ -2795,6 +2987,27 @@ void OnOverlay(effect_runtime*) {
                         "shadows, the characters' most of all. The game keeps its ray tracing on but these shadows "
                         "off. Costs about 1.5 ms a frame in Paulownia Mall at Performance on an RTX 5070 Ti, more "
                         "at higher render scales. Needs a ray tracing (RTX) card; works with or without DLSS.");
+  bool rt_ao = g_config.rt_ao;
+  ImGui::BeginDisabled(g_rt_vars[kRtAo].values.load() == nullptr);
+  if (ImGui::Checkbox("Ray-traced AO", &rt_ao)) {
+    g_config.rt_ao = rt_ao;
+    SaveConfig();
+  }
+  ImGui::EndDisabled();
+  ImGui::SetItemTooltip("Ambient occlusion from the game's own ray tracing instead of SSAO: soft shading where "
+                        "geometry really encloses (corners, ledges, under things) and none on open surfaces. The "
+                        "game's characters get a share of it (below), as their toon shading undoes it in a way that "
+                        "only holds for SSAO's range. Costs about 0.8 ms a frame in Paulownia Mall at Performance on "
+                        "an RTX 5070 Ti. Needs a ray tracing (RTX) card.");
+  float characters = g_config.rt_ao_characters;
+  ImGui::BeginDisabled(!g_config.rt_ao);
+  if (ImGui::SliderFloat("Characters' share of it", &characters, 0.0f, 0.5f, "%.2f")) {
+    g_config.rt_ao_characters = characters;
+    SaveConfig();
+  }
+  ImGui::EndDisabled();
+  ImGui::SetItemTooltip("How much of the ray traced occlusion the characters (and other movable objects) keep: 0 "
+                        "none, 0.35 about SSAO's strength on them, 0.5 at most (the toon shading's limit).");
   bool rt_translucency = g_config.rt_translucency;
   ImGui::BeginDisabled(g_rt_vars[kRtTranslucency].values.load() == nullptr);
   if (ImGui::Checkbox("Ray-traced translucency", &rt_translucency)) {
@@ -2893,6 +3106,17 @@ void OnOverlay(effect_runtime*) {
       ImGui::TextWrapped("Ray-traced shadows: r.RayTracing.Shadows not found (%s)",
                          g_rt_vars[kRtShadows].detail.c_str());
   }
+  if (g_config.rt_ao || g_aofix_ran) {
+    if (g_rt_vars[kRtAo].values.load() != nullptr)
+      ImGui::Text("Ray-traced AO: r.RayTracing.AmbientOcclusion %d (the game's %d), %s", g_rt_vars[kRtAo].Value(),
+                  g_rt_vars[kRtAo].Game(), g_aofix_ran ? "corrected for the characters" : "not drawn this frame");
+    else
+      ImGui::TextWrapped("Ray-traced AO: r.RayTracing.AmbientOcclusion not found (%s)", g_rt_vars[kRtAo].detail.c_str());
+    ImGui::Text("Its original back after the character pass %llu times, at the TAA %llu, missed %llu",
+                static_cast<unsigned long long>(g_ao_restored_after.load()),
+                static_cast<unsigned long long>(g_ao_restored_at_taa.load()),
+                static_cast<unsigned long long>(g_ao_restore_missed.load()));
+  }
   if (g_config.rt_translucency && g_rt_vars[kRtTranslucency].values.load() != nullptr)
     ImGui::Text("Ray-traced translucency: r.RayTracing.Translucency %d (the game's %d)",
                 g_rt_vars[kRtTranslucency].Value(), g_rt_vars[kRtTranslucency].Game());
@@ -2946,7 +3170,7 @@ void OnOverlay(effect_runtime*) {
                                              : "Development: the AO composite tests no flags.");
     }
     bool fix = g_aofix_on;
-    if (ImGui::Checkbox("Correct the ray traced AO texture itself before the composite (clamp, skipped pixels 1)", &fix)) {
+    if (ImGui::Checkbox("Ray traced AO fix (the characters keep their share; off: the game's broken look)", &fix)) {
       g_aofix_on = fix;
       Log(reshade::log::level::info, fix ? "Development: the ray traced AO fix on." : "Development: the ray traced AO fix off.");
     }

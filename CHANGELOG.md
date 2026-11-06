@@ -5,6 +5,12 @@
 - Ray-traced shadows (`RayTracedShadows`, off by default): the game keeps Unreal's ray tracing on (its reflections use
   it in places such as Paulownia Mall) but its ray-traced shadows off. On, the shadows come from ray tracing instead of
   shadow maps: sharper and more defined, the characters' most of all, at about 1.5 ms a frame at Performance.
+- Ray-traced AO (`RayTracedAO`, off by default): ambient occlusion from the game's ray tracing instead of SSAO. The
+  game's own ray-traced AO breaks its characters (near-black bodies, glowing rims): its character pass divides their
+  color by the square root of the AO, which only holds for SSAO's range, and the ray-traced AO reaches 0. The add-on
+  corrects the AO texture right before the game uses it: the characters (and other movable objects) keep
+  `RayTracedAOCharacters` of the occlusion (0.35 by default, about SSAO's strength on them; 0.5 at most), and the
+  original goes back for the denoiser's next frame. About 0.8 ms a frame at Performance in Paulownia Mall.
 - Ray-traced translucency (`RayTracedTranslucency`, off by default): glass and other see-through surfaces from the
   game's ray tracing, at about 0.6 ms a frame.
 

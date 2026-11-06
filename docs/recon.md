@@ -313,3 +313,34 @@ shaders, DLSS's input and output, the SSAO pass's output, a one-frame pass trace
   (13.86 ms, +5.6); the game's state again 112.8 fps (8.61 ms). Ray traced AO and GI break the characters' toon
   shading: with AO, bright rims on Junpei's cap and coat edges and a dark blotchy face; with GI, his coat and the
   protagonist glow orange-gold. No settings for those two.
+- Why ray traced AO breaks the characters (2026-11-05, Paulownia Mall, `captures/shots/2026-11-05-rtao` and
+  `-rtao2`, frame dumps and pass traces with the AO texture's readers marked):
+  - Unreal applies the frame's AO, SSAO or the ray traced one in its place, in a composite (PS `b9a947d6`, a
+    full-screen triangle, before the lights): alpha = 1 + Intensity × (AO.x − 1) for every lit pixel, blended as
+    color × alpha (blend ONE, SRC_ALPHA; Intensity 1). It runs under SSAO too. The ray traced AO texture is RGBA16F
+    (.x the AO, .y and .z hit data, .w 0) and alternates between two textures every frame: it is also the denoiser's
+    history.
+  - Its readers: the denoiser's last pass (CS `8a83f898`), the composite (t1), the ray traced reflections' composite
+    (PS `a9bea77f`, t14) and the game's **character pass** (PS `0ce72bea`, t2), the last of them. Under SSAO the light
+    passes (`7da0bd62`, `f0a5f0fd`) read the AO too.
+  - The character pass, on the pixels of characters (custom stencil 1 to 5 where the custom depth is the scene's),
+    divides the color, by then the composite's base × AO plus the lights and reflections, by max(√AO, 1e-4), then
+    draws the toon outline from four neighbors. SSAO never goes below 0.5 (at most ×1.41); the ray traced AO reaches 0
+    on 5% of character pixels, so the division multiplies the lit parts by up to 10,000: the glowing rims (final
+    luminance up to 29,752). Where the composite left the characters alone (the add-on's composite skipping them),
+    the whole character blew up and bloom spread a white haze over the screen.
+  - Every lit pixel is shading model 1 (default lit), so no shading model mask can single out the characters.
+    GBufferB.a's flags: the static scene has 0xC0, the characters and the other movable objects (benches, shutters,
+    the stroller, doors) 0x80. Roughness, specular and metallic do not separate characters from shutters.
+  - The fix (AoFix, `src/rt_ao_fix.hlsl`): at the composite's draw a compute pass changes the AO texture in place,
+    before any reader: clamped to 0..1, and on pixels without flag 0x40, AO' = 1 − share × (1 − AO). With share 0 the
+    characters look as under SSAO (frame dump: final luminance mean 0.097 and max 4.8 against SSAO's 0.086 and 3.5;
+    the static scene keeps the ray traced AO). On the characters SSAO averages 0.83 (5th percentile 0.64) and the ray
+    traced AO 0.52 (0): share 0.35 gives 0.83 (0.65), SSAO's strength, and a division of at most ×1.24. As the texture
+    is the denoiser's history, the change fed back (the characters' raw AO rose from 0.52 to 0.76 within seconds); the
+    original is copied away before the change and copied back after the character pass (or at the TAA if that pass
+    does not come). The pass costs about 0.03 ms; the ray traced AO itself 0.8 ms (105 against 114 fps). Clamping
+    alone changes nothing.
+  - Ray traced AO against SSAO on the static scene (luminance ratio of frame dumps, characters masked out): median
+    1.00, 5th percentile 0.62, 95th 1.26; darker in creases, ledges, window frames and pillar edges, lighter on open
+    walls where SSAO darkens a little.

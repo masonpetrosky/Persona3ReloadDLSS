@@ -1,11 +1,13 @@
-// Development: corrects the frame's ray traced AO texture in place, right before the game's AO composite reads it, so
-// the composite and every later pass that reads it see the same values: AO clamped to 0..1, and 1 (no occlusion) on
-// the pixels the control word skips (by shading model and by GBufferB's flag bits, as in rt_ao_composite.hlsl).
+// Corrects the frame's ray traced AO texture in place, right before the game's AO composite reads it, so the composite
+// and every later pass that reads it see the same values: the AO clamped to 0..1, and on the pixels the control word
+// selects (the characters and other movable objects, by GBufferB's flag bits; or by shading model, for development)
+// only a share of the occlusion: 1 - Share * (1 - AO). The game's character pass divides their color by the square
+// root of the AO, which it was made to do for SSAO's 0.5 to 1; a share of at most 0.5 keeps them in that range.
 // SPDX-License-Identifier: MIT
 
 cbuffer Constants : register(b0) {
-  uint Control;  // bits 0-15: shading models to skip; bits 24-31: GBufferB.a flags to test; bits 16-23: skip value
-  uint Unused;
+  uint Control;  // bits 0-15: shading models to select; bits 24-31: GBufferB.a flags to test; bits 16-23: their value
+  float Share;   // the share of the occlusion the selected pixels keep (0: none, AO 1)
   uint2 AoSize;  // the AO texture's size; GBufferB is read at the same UV
   float2 GBufferScale;  // GBufferB's size / the AO texture's size
   float2 Padding;
@@ -21,8 +23,10 @@ void main(uint3 id : SV_DispatchThreadID) {
   const uint shading_model = packed & 15u;
   const uint flag_mask = (Control >> 24) & 0xF0u;
   const uint flag_value = (Control >> 16) & 0xF0u;
-  const bool skip = ((Control >> shading_model) & 1u) != 0u || (flag_mask != 0u && (packed & flag_mask) == flag_value);
+  const bool selected =
+      ((Control >> shading_model) & 1u) != 0u || (flag_mask != 0u && (packed & flag_mask) == flag_value);
   float4 v = Ao[id.xy];
-  v.x = skip ? 1.0 : saturate(v.x);
+  const float ao = saturate(v.x);
+  v.x = selected ? 1.0 - Share * (1.0 - ao) : ao;
   Ao[id.xy] = v;
 }
