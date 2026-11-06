@@ -117,6 +117,10 @@ bool Dlss::Init(ID3D12Device* device, const std::wstring& dll_dir, const std::ws
     status_ = "NGX parameter allocation failed " + Hex(result);
     return false;
   }
+  if (rr_available_ && NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_AllocateParameters(&rr_params_))) {
+    rr_params_ = nullptr;
+    rr_available_ = false;
+  }
   available_ = true;
   status_ = "ready";
   return true;
@@ -125,7 +129,9 @@ bool Dlss::Init(ID3D12Device* device, const std::wstring& dll_dir, const std::ws
 void Dlss::Shutdown() {
   ReleaseFeature();
   if (params_ != nullptr) NVSDK_NGX_D3D12_DestroyParameters(params_);
+  if (rr_params_ != nullptr) NVSDK_NGX_D3D12_DestroyParameters(rr_params_);
   params_ = nullptr;
+  rr_params_ = nullptr;
   if (initialized_) NVSDK_NGX_D3D12_Shutdown1(device_);
   initialized_ = false;
   available_ = false;
@@ -144,14 +150,15 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   ReleaseFeature();
   for (const Mode& m : kModes) NVSDK_NGX_Parameter_SetUI(params_, m.preset_hint, static_cast<unsigned>(preset));
   // Ray Reconstruction: NVIDIA's default preset for every mode, as NVIDIA recommends.
-  for (const char* const hint :
-       {NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA,
-        NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality,
-        NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced,
-        NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance,
-        NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance,
-        NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality})
-    NVSDK_NGX_Parameter_SetUI(params_, hint, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default);
+  if (ray_reconstruction)
+    for (const char* const hint :
+         {NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA,
+          NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality,
+          NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced,
+          NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance,
+          NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance,
+          NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality})
+      NVSDK_NGX_Parameter_SetUI(rr_params_, hint, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default);
 
   // The smallest render size the mode accepts; the feature is created for the size the game renders at.
   const Mode& mode = PickMode(scale);
@@ -186,7 +193,7 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
     create.InTargetHeight = height;
     create.InPerfQualityValue = mode.value;
     create.InFeatureCreateFlags = flags;
-    result = NGX_D3D12_CREATE_DLSSD_EXT(cmd, 1, 1, &feature_, params_, &create);
+    result = NGX_D3D12_CREATE_DLSSD_EXT(cmd, 1, 1, &feature_, rr_params_, &create);
   } else {
     NVSDK_NGX_DLSS_Create_Params create = {};
     create.Feature.InWidth = max_w;
@@ -265,7 +272,7 @@ bool Dlss::Evaluate(ID3D12GraphicsCommandList* cmd, const DlssInputs& in) {
     eval.InPreExposure = in.pre_exposure;
     eval.InExposureScale = 1.0f;
     eval.InFrameTimeDeltaInMsec = in.frame_time_ms;
-    const NVSDK_NGX_Result result = NGX_D3D12_EVALUATE_DLSSD_EXT(cmd, feature_, params_, &eval);
+    const NVSDK_NGX_Result result = NGX_D3D12_EVALUATE_DLSSD_EXT(cmd, feature_, rr_params_, &eval);
     if (NVSDK_NGX_FAILED(result)) {
       status_ = "DLSS Ray Reconstruction evaluation failed " + Hex(result);
       return false;

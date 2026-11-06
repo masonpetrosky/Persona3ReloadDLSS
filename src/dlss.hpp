@@ -80,7 +80,11 @@ class Dlss {
 
  private:
   ID3D12Device* device_ = nullptr;
-  NVSDK_NGX_Parameter* params_ = nullptr;
+  // One parameter block per feature: a block keeps every value set on it, and super resolution read Ray
+  // Reconstruction's matrix pointers, long stale, after a switch back (2026-11-05: "WorldToScreenMatrix not
+  // invertible" from NGX every frame).
+  NVSDK_NGX_Parameter* params_ = nullptr;     // super resolution
+  NVSDK_NGX_Parameter* rr_params_ = nullptr;  // Ray Reconstruction
   NVSDK_NGX_Handle* feature_ = nullptr;
   bool initialized_ = false;
   bool available_ = false;
