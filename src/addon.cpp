@@ -1614,6 +1614,7 @@ std::array<AoBackupTexture, 2> g_ao_backups;
 std::atomic<uint64_t> g_ao_restore{0};    // the AO texture to put back, 0 for none
 std::atomic<uint64_t> g_ao_restore_from{0};  // its copy
 std::atomic<uint64_t> g_ao_restored_after{0}, g_ao_restored_at_taa{0}, g_ao_restore_missed{0};  // counts
+std::atomic<uint64_t> g_ao_fixes{0};  // composites AoFix ran before
 
 // From OnInitPipeline: the game's character pass pipelines noted, and a copy of the game's composite pipeline with the
 // add-on's pixel shader (development).
@@ -1875,7 +1876,15 @@ void AocDraw(command_list* cmd, uint32_t vertices, uint32_t instances) {
   if (ours == 0) return;
   g_aoc_frame = g_frame.load();
   // A texture to put back still, from an earlier composite: neither the character pass nor the TAA came after it.
-  if (g_ao_restore.exchange(0) != 0) ++g_ao_restore_missed;
+  if (g_ao_restore.exchange(0) != 0 && ++g_ao_restore_missed <= 3) {
+    char text[200];
+    std::snprintf(text, sizeof(text),
+                  "Ray traced AO: an AO texture did not get its original back (no character pass or TAA after its "
+                  "composite; frame %llu, %llu so far).",
+                  static_cast<unsigned long long>(g_frame.load()),
+                  static_cast<unsigned long long>(g_ao_restore_missed.load()));
+    Log(reshade::log::level::warning, text);
+  }
   const uint32_t control = (g_aoc_skip.load() & 0xFFFEu) | (g_aoc_flags.load() << 16);
   bool fixed = false;
   if (g_config.dev_dumps || g_aofix_on) {
@@ -1903,7 +1912,10 @@ void AocDraw(command_list* cmd, uint32_t vertices, uint32_t instances) {
       const bool ssao = format_to_typeless(md.texture.format) == format::r8_typeless;
       if (g_aofix_on && gbuffer != 0 && mask != 0 && !ssao && AoBackup(cmd, mask)) {
         fixed = AoFix(cmd, *data, gbuffer, mask, kAoFixControl, g_config.rt_ao_characters.load());
-        if (fixed) g_ao_restore = mask.handle;
+        if (fixed) {
+          g_ao_restore = mask.handle;
+          ++g_ao_fixes;
+        }
       }
     }
   }
@@ -2403,7 +2415,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
   const uint64_t frames = ++g_dlss_frames;
   if (frames == 1 || frames % 3000 == 0) {
     const int32_t* const samples = g_taa_samples.load();
-    char text[400];
+    char text[640];
     std::snprintf(text, sizeof(text),
                   "DLSS frame %llu (TAA dispatch %llu): %ux%u to %ux%u, jitter %+.3f %+.3f px, %d jitter phases, "
                   "corner jitter frames %llu, TAA sample index %.0f of %.0f, pre-exposure %.3g, camera cut %d, "
@@ -2414,7 +2426,18 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
                   c.pre_exposure,
                   c.camera_cut ? 1 : 0, in.reset ? 1 : 0, static_cast<unsigned long long>(g_failures.load()),
                   g_rt_rays_last.load(), g_rt_builds_last.load());
-    Log(reshade::log::level::info, text);
+    std::string line = text;
+    if (g_ao_fixes.load() != 0) {  // the ray traced AO fix so far
+      std::snprintf(text, sizeof(text),
+                    "; ray traced AO fixed %llu times (characters %.2f), its original back after the character pass "
+                    "%llu, at the TAA %llu, missed %llu",
+                    static_cast<unsigned long long>(g_ao_fixes.load()), g_config.rt_ao_characters.load(),
+                    static_cast<unsigned long long>(g_ao_restored_after.load()),
+                    static_cast<unsigned long long>(g_ao_restored_at_taa.load()),
+                    static_cast<unsigned long long>(g_ao_restore_missed.load()));
+      line += text;
+    }
+    Log(reshade::log::level::info, line);
   }
   return true;
 }
