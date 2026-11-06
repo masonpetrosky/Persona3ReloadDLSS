@@ -6,6 +6,7 @@
 
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_helpers.h>
+#include <nvsdk_ngx_helpers_dlssd_d3d.h>
 
 #include <algorithm>
 #include <cmath>
@@ -95,10 +96,13 @@ bool Dlss::Init(ID3D12Device* device, const std::wstring& dll_dir, const std::ws
     status_ = "NGX capability query failed " + Hex(result);
     return false;
   }
-  int dlss_available = 0, needs_driver = 0;
+  int dlss_available = 0, needs_driver = 0, rr_available = 0, rr_needs_driver = 0;
   NVSDK_NGX_Parameter_GetI(caps, NVSDK_NGX_Parameter_SuperSampling_Available, &dlss_available);
   NVSDK_NGX_Parameter_GetI(caps, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &needs_driver);
+  NVSDK_NGX_Parameter_GetI(caps, NVSDK_NGX_Parameter_SuperSamplingDenoising_Available, &rr_available);
+  NVSDK_NGX_Parameter_GetI(caps, NVSDK_NGX_Parameter_SuperSamplingDenoising_NeedsUpdatedDriver, &rr_needs_driver);
   NVSDK_NGX_D3D12_DestroyParameters(caps);
+  rr_available_ = rr_available != 0 && rr_needs_driver == 0;
   if (needs_driver) {
     status_ = "DLSS needs a newer NVIDIA driver";
     return false;
@@ -130,10 +134,24 @@ void Dlss::Shutdown() {
 }
 
 bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t height, uint32_t render_width,
-                  uint32_t render_height, float scale, int preset, bool hdr, bool auto_exposure) {
+                  uint32_t render_height, float scale, int preset, bool hdr, bool auto_exposure,
+                  bool ray_reconstruction) {
   if (!available_) return false;
+  if (ray_reconstruction && !rr_available_) {
+    status_ = "DLSS Ray Reconstruction is not available (nvngx_dlssd.dll not found, or the GPU or driver)";
+    return false;
+  }
   ReleaseFeature();
   for (const Mode& m : kModes) NVSDK_NGX_Parameter_SetUI(params_, m.preset_hint, static_cast<unsigned>(preset));
+  // Ray Reconstruction: NVIDIA's default preset for every mode, as NVIDIA recommends.
+  for (const char* const hint :
+       {NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA,
+        NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality,
+        NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced,
+        NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance,
+        NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance,
+        NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality})
+    NVSDK_NGX_Parameter_SetUI(params_, hint, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default);
 
   // The smallest render size the mode accepts; the feature is created for the size the game renders at.
   const Mode& mode = PickMode(scale);
@@ -153,21 +171,40 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   min_h = (std::min)(min_h, max_h);
 
   // Motion vectors at render resolution without jitter, reverse-Z depth; HDR: linear color.
-  NVSDK_NGX_DLSS_Create_Params create = {};
-  create.Feature.InWidth = max_w;
-  create.Feature.InHeight = max_h;
-  create.Feature.InTargetWidth = width;
-  create.Feature.InTargetHeight = height;
-  create.Feature.InPerfQualityValue = mode.value;
-  create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
-  if (hdr) create.InFeatureCreateFlags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
-  if (hdr && auto_exposure) create.InFeatureCreateFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
-  const NVSDK_NGX_Result result = NGX_D3D12_CREATE_DLSS_EXT(cmd, 1, 1, &feature_, params_, &create);
+  int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+  if (hdr) flags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
+  NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
+  if (ray_reconstruction) {
+    // Hardware depth, the roughness in the normals' .w; no exposure texture or auto-exposure for Ray Reconstruction.
+    NVSDK_NGX_DLSSD_Create_Params create = {};
+    create.InDenoiseMode = NVSDK_NGX_DLSS_Denoise_Mode_DLUnified;
+    create.InRoughnessMode = NVSDK_NGX_DLSS_Roughness_Mode_Packed;
+    create.InUseHWDepth = NVSDK_NGX_DLSS_Depth_Type_HW;
+    create.InWidth = max_w;
+    create.InHeight = max_h;
+    create.InTargetWidth = width;
+    create.InTargetHeight = height;
+    create.InPerfQualityValue = mode.value;
+    create.InFeatureCreateFlags = flags;
+    result = NGX_D3D12_CREATE_DLSSD_EXT(cmd, 1, 1, &feature_, params_, &create);
+  } else {
+    NVSDK_NGX_DLSS_Create_Params create = {};
+    create.Feature.InWidth = max_w;
+    create.Feature.InHeight = max_h;
+    create.Feature.InTargetWidth = width;
+    create.Feature.InTargetHeight = height;
+    create.Feature.InPerfQualityValue = mode.value;
+    if (hdr && auto_exposure) flags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
+    create.InFeatureCreateFlags = flags;
+    result = NGX_D3D12_CREATE_DLSS_EXT(cmd, 1, 1, &feature_, params_, &create);
+  }
   if (NVSDK_NGX_FAILED(result)) {
     feature_ = nullptr;
-    status_ = "DLSS feature creation failed " + Hex(result);
+    status_ = std::string(ray_reconstruction ? "DLSS Ray Reconstruction" : "DLSS") + " feature creation failed " +
+              Hex(result);
     return false;
   }
+  ray_reconstruction_ = ray_reconstruction;
   width_ = width;
   height_ = height;
   scale_ = scale;
@@ -183,9 +220,13 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
     std::snprintf(preset_text, sizeof(preset_text), "NVIDIA's default, %s", DefaultPresetLetter(scale));
   else
     std::snprintf(preset_text, sizeof(preset_text), "%d", preset);
+  if (ray_reconstruction) std::snprintf(preset_text, sizeof(preset_text), "NVIDIA's default, Ray Reconstruction");
   std::snprintf(text, sizeof(text), "running %s (preset %s), render %ux%u to %ux%u, output %ux%u (%s)", mode.name,
                 preset_text, min_w, min_h, max_w, max_h, width, height,
-                !hdr ? "after tonemapping" : auto_exposure ? "auto-exposure" : "game exposure");
+                ray_reconstruction ? "pre-exposure only"
+                : !hdr             ? "after tonemapping"
+                : auto_exposure    ? "auto-exposure"
+                                   : "game exposure");
   status_ = text;
   return true;
 }
@@ -193,12 +234,44 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
 void Dlss::ReleaseFeature() {
   if (feature_ != nullptr) NVSDK_NGX_D3D12_ReleaseFeature(feature_);
   feature_ = nullptr;
+  ray_reconstruction_ = false;
   width_ = height_ = 0;
   min_width_ = min_height_ = max_width_ = max_height_ = 0;
 }
 
 bool Dlss::Evaluate(ID3D12GraphicsCommandList* cmd, const DlssInputs& in) {
   if (feature_ == nullptr) return false;
+  if (ray_reconstruction_) {
+    if (in.diffuse_albedo == nullptr || in.specular_albedo == nullptr || in.normals_roughness == nullptr) {
+      status_ = "DLSS Ray Reconstruction evaluation without its guides";
+      return false;
+    }
+    NVSDK_NGX_D3D12_DLSSD_Eval_Params eval = {};
+    eval.pInColor = in.color;
+    eval.pInOutput = in.output;
+    eval.pInDepth = in.depth;
+    eval.pInMotionVectors = in.motion;
+    eval.pInDiffuseAlbedo = in.diffuse_albedo;
+    eval.pInSpecularAlbedo = in.specular_albedo;
+    eval.pInNormals = in.normals_roughness;  // roughness in .w (NVSDK_NGX_DLSS_Roughness_Mode_Packed)
+    eval.InJitterOffsetX = in.jitter_x;
+    eval.InJitterOffsetY = in.jitter_y;
+    eval.InRenderSubrectDimensions = {in.width, in.height};
+    eval.InReset = in.reset ? 1 : 0;
+    eval.InMVScaleX = in.mv_scale_x;
+    eval.InMVScaleY = in.mv_scale_y;
+    eval.pInWorldToViewMatrix = const_cast<float*>(in.world_to_view);
+    eval.pInViewToClipMatrix = const_cast<float*>(in.view_to_clip);
+    eval.InPreExposure = in.pre_exposure;
+    eval.InExposureScale = 1.0f;
+    eval.InFrameTimeDeltaInMsec = in.frame_time_ms;
+    const NVSDK_NGX_Result result = NGX_D3D12_EVALUATE_DLSSD_EXT(cmd, feature_, params_, &eval);
+    if (NVSDK_NGX_FAILED(result)) {
+      status_ = "DLSS Ray Reconstruction evaluation failed " + Hex(result);
+      return false;
+    }
+    return true;
+  }
   NVSDK_NGX_D3D12_DLSS_Eval_Params eval = {};
   eval.Feature.pInColor = in.color;
   eval.Feature.pInOutput = in.output;

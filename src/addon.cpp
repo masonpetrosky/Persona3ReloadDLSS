@@ -42,6 +42,7 @@
 #include "kMotionVectorsCs.h"
 #include "kRtAoCompositePs.h"
 #include "kRtAoFixCs.h"
+#include "kRrGuidesCs.h"
 
 extern "C" __declspec(dllexport) const char* NAME = "Persona 3 Reload DLSS";
 extern "C" __declspec(dllexport) const char* DESCRIPTION =
@@ -106,7 +107,13 @@ struct TaaConstants {
   float view_size[4] = {};  // width, height, 1 / width, 1 / height
   float pre_exposure = 1.0f;
   float taa_params[4] = {};  // TemporalAAParams: sample index (as the passes saw it), sample count
+  // View's first rows (the 2026-11-05 traces: rows 0-3 TranslatedWorldToClip, with the jitter; rows 12-15
+  // TranslatedWorldToView, a rotation without translation), row major for row vectors, for Ray Reconstruction.
+  float translated_world_to_clip[16] = {};
+  float translated_world_to_view[16] = {};
 };
+constexpr uint32_t kTranslatedWorldToClip = 0;     // View: float4x4, bytes 0-63
+constexpr uint32_t kTranslatedWorldToView = 192;   // View: float4x4, bytes 192-255
 
 // motion_vectors.hlsl's root constants (b0).
 struct MotionConstants {
@@ -187,6 +194,9 @@ struct Config {
   std::atomic<bool> rt_gi{false};
   // The same for translucency (r.RayTracing.Translucency held at 1; the game's -1 leaves it to the post process).
   std::atomic<bool> rt_translucency{false};
+  // DLSS Ray Reconstruction in place of super resolution: it also denoises the ray traced lighting, from guide buffers
+  // made from the G-buffer (rr_guides.hlsl). Development so far (dev\rt.txt rr=), read at load.
+  std::atomic<bool> ray_reconstruction{false};
   // Development: frame and shader dumps for offline analysis (DevDump below), read at load.
   bool dev_dumps = false;
 };
@@ -311,6 +321,21 @@ constexpr int kRtGi = 3;            // r.RayTracing.GlobalIllumination: 1 brute 
 constexpr int kRtTranslucency = 4;  // r.RayTracing.Translucency, also the RayTracedTranslucency setting
 EngineVariable<int32_t> g_rt_vars[kRtCount];
 std::atomic<int> g_rt_modes[kRtCount] = {-1, -1, -1, -1, -1};
+// Development, for Ray Reconstruction: Unreal's denoisers (dev\rt.txt dnreflections= dnocclusion= dnshadowing=
+// dnindirect= dngiray=: -1 the game's, 0 off, 1 the default denoiser, 2 Unreal's screen space one; keys that hold no
+// other key, as the parser finds keys anywhere in the text) and the ray traced GI's screen percentage (gipct=, -1 the
+// game's).
+constexpr int kDenoiserCount = 5;
+constexpr const wchar_t* kDenoiserVariables[kDenoiserCount] = {
+    L"r.Reflections.Denoiser", L"r.AmbientOcclusion.Denoiser", L"r.Shadow.Denoiser", L"r.DiffuseIndirect.Denoiser",
+    L"r.RayTracing.GlobalIllumination.Denoiser"};
+constexpr const char* kDenoiserKeys[kDenoiserCount] = {"dnreflections", "dnocclusion", "dnshadowing", "dnindirect",
+                                                       "dngiray"};
+EngineVariable<int32_t> g_denoisers[kDenoiserCount];
+std::atomic<int> g_denoiser_modes[kDenoiserCount] = {-1, -1, -1, -1, -1};
+EngineVariable<float> g_gi_percent;  // r.RayTracing.GlobalIllumination.ScreenPercentage
+std::atomic<float> g_gi_percent_mode{-1.0f};
+std::atomic<bool> g_rr_from_ini{false};  // RayReconstruction as the ini has it (dev\rt.txt "game" goes back to it)
 std::atomic<uint32_t> g_rt_rays_now{0}, g_rt_builds_now{0}, g_rt_top_now{0};
 std::atomic<uint32_t> g_rt_rays_last{0}, g_rt_builds_last{0}, g_rt_top_last{0};
 std::atomic<uint32_t> g_rt_ray_width{0}, g_rt_ray_height{0};  // the last ray dispatch's size
@@ -376,6 +401,14 @@ resource_view g_exposure_uav = {0};
 pipeline_layout g_mv_layout = {0};
 pipeline g_mv_pipeline = {0};
 bool g_mv_failed = false;
+
+// Ray Reconstruction's guides (rr_guides.hlsl): RGBA16F at the TAA input's size, under g_dlss_mutex, in
+// shader_resource between frames.
+resource g_rr_guides[3] = {};  // diffuse albedo, specular albedo, normals with roughness
+resource_view g_rr_guide_uavs[3] = {};
+pipeline_layout g_rr_layout = {0};
+pipeline g_rr_pipeline = {0};
+bool g_rr_failed = false;
 
 // Development: the pass that corrects the ray traced AO texture in place (AoFix, rt_ao_fix.hlsl), under g_aofix_mutex.
 std::mutex g_aofix_mutex;
@@ -454,6 +487,8 @@ void LoadConfig() {
   g_config.rt_ao_characters = std::clamp(ReadFloat(L"RayTracedAOCharacters", 0.35f), 0.0f, 0.5f);
   g_config.rt_gi = ReadInt(L"RayTracedGI", 0) != 0;
   g_config.rt_translucency = ReadInt(L"RayTracedTranslucency", 0) != 0;
+  g_config.ray_reconstruction = ReadInt(L"RayReconstruction", 0) != 0;
+  g_rr_from_ini = g_config.ray_reconstruction.load();
   g_config.game_exposure = ReadInt(L"GameExposure", 1) != 0;
   g_config.motion_mode = std::clamp(ReadInt(L"MotionVectors", 0), 0, 2);
 }
@@ -845,6 +880,9 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
         g_aoc_flags = kAocFlagsDefault;
         g_aofix_on = true;
         g_gi_characters = 1.0f;
+        for (auto& mode : g_denoiser_modes) mode = -1;
+        g_gi_percent_mode = -1.0f;
+        g_config.ray_reconstruction = g_rr_from_ini.load();
       }
       for (int i = 0; i < kRtCount; ++i) {  // gi also takes 2, final gather (1 is brute force)
         const std::string key = std::string(kRtKeys[i]) + "=";
@@ -853,6 +891,16 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
       }
       if (const char* const at = std::strstr(text, "gichars="))
         g_gi_characters = std::clamp(static_cast<float>(std::atof(at + 8)), 0.0f, 1.0f);
+      if (const char* const at = std::strstr(text, "rr=")) g_config.ray_reconstruction = std::atoi(at + 3) != 0;
+      // Unreal's denoisers (-1 the game's, 0 off, 1 its default denoiser, 2 Unreal's screen space one) and the ray
+      // traced GI's screen percentage (-1 the game's).
+      for (int i = 0; i < kDenoiserCount; ++i) {
+        const std::string key = std::string(kDenoiserKeys[i]) + "=";
+        if (const char* const at = std::strstr(text, key.c_str()))
+          g_denoiser_modes[i] = std::clamp(std::atoi(at + key.size()), -1, 2);
+      }
+      if (const char* const at = std::strstr(text, "gipct="))
+        g_gi_percent_mode = std::clamp(static_cast<float>(std::atof(at + 6)), -1.0f, 100.0f);
       if (const char* const at = std::strstr(text, "aoc=")) g_aoc_on = std::atoi(at + 4) != 0;
       if (const char* const at = std::strstr(text, "aoskip="))
         g_aoc_skip = static_cast<uint32_t>(std::strtoul(at + 7, nullptr, 0)) & 0xFFFEu;
@@ -1114,7 +1162,31 @@ bool ReadTaaConstants(device* dev, const p3rdlss::Descriptors& descriptors, cons
   std::memcpy(out->view_size, at(kViewSizeAndInvSize), sizeof(out->view_size));
   out->pre_exposure = *at(kPreExposure);
   std::memcpy(out->taa_params, at(kTemporalAAParams), sizeof(out->taa_params));
+  if (!ReadBuffer(dev, data.cbvs[view], kTranslatedWorldToClip, sizeof(out->translated_world_to_clip),
+                  out->translated_world_to_clip) ||
+      !ReadBuffer(dev, data.cbvs[view], kTranslatedWorldToView, sizeof(out->translated_world_to_view),
+                  out->translated_world_to_view)) {
+    *why = "its View matrices could not be read";
+    return false;
+  }
   return true;
+}
+
+// Ray Reconstruction's camera from View: world to view is TranslatedWorldToView (a rotation: Unreal's translated world
+// differs from the world by the camera's position, which normals do not see), view to clip is its inverse (the
+// transposed rotation) times TranslatedWorldToClip. Row major for row vectors.
+void RayReconstructionMatrices(const TaaConstants& c, float world_to_view[16], float view_to_clip[16]) {
+  std::memcpy(world_to_view, c.translated_world_to_view, 16 * sizeof(float));
+  float inverse[16] = {};  // the transposed rotation, (0, 0, 0, 1) in the last row
+  for (int r = 0; r < 3; ++r)
+    for (int k = 0; k < 3; ++k) inverse[r * 4 + k] = c.translated_world_to_view[k * 4 + r];
+  inverse[15] = 1.0f;
+  for (int r = 0; r < 4; ++r)
+    for (int k = 0; k < 4; ++k) {
+      float sum = 0.0f;
+      for (int j = 0; j < 4; ++j) sum += inverse[r * 4 + j] * c.translated_world_to_clip[j * 4 + k];
+      view_to_clip[r * 4 + k] = sum;
+    }
 }
 
 // --- SSAO's noise ----------------------------------------------------------------------------------------------
@@ -1287,9 +1359,40 @@ bool TrackedState(resource res, resource_usage* state) {
   return false;
 }
 
+// --- Ray Reconstruction's G-buffer ---------------------------------------------------------------------------------
+
+// The G-buffer targets of the base pass drawn last (Unreal's scene textures, alive for the whole frame): 0 GBufferA
+// (R10G10B10A2: the world normal * 0.5 + 0.5), 1 GBufferB (BGRA8: metallic, specular, roughness, shading model and
+// flags), 2 GBufferC (BGRA8 sRGB: the base color). Noted where the game binds the base pass's six targets (scene color
+// and GBufferA to E; the planar reflection's base pass comes first in a frame, the main view's last), with the states
+// the game's barriers leave them in, for the guides pass at the TAA.
+struct GBufferTexture {
+  std::atomic<uint64_t> handle{0};
+  std::atomic<uint32_t> state{0};  // resource_usage
+};
+std::array<GBufferTexture, 3> g_gbuffer;
+
+void OnBindRenderTargets(command_list* cmd_list, uint32_t count, const resource_view* rtvs, resource_view) {
+  DevAoCopy(cmd_list);
+  if (count != 6 || rtvs == nullptr || rtvs[1] == 0 || rtvs[2] == 0 || rtvs[3] == 0) return;
+  device* const dev = cmd_list->get_device();
+  if (dev->get_resource_view_desc(rtvs[1]).format != format::r10g10b10a2_unorm ||
+      dev->get_resource_view_desc(rtvs[2]).format != format::b8g8r8a8_unorm ||
+      dev->get_resource_view_desc(rtvs[3]).format != format::b8g8r8a8_unorm_srgb)
+    return;
+  for (int i = 0; i < 3; ++i) {
+    g_gbuffer[i].handle = dev->get_resource_from_view(rtvs[i + 1]).handle;
+    g_gbuffer[i].state = static_cast<uint32_t>(resource_usage::render_target);
+  }
+}
+
 void OnBarrier(command_list* cmd_list, uint32_t count, const resource* resources, const resource_usage*,
                const resource_usage* new_states) {
   DevAoCopy(cmd_list);
+  for (uint32_t i = 0; i < count; ++i)
+    for (GBufferTexture& g : g_gbuffer)
+      if (resources[i].handle != 0 && g.handle.load(std::memory_order_relaxed) == resources[i].handle)
+        g.state = static_cast<uint32_t>(new_states[i]);
   const uint32_t tracked = g_rg8_count.load(std::memory_order_acquire);
   if (tracked == 0) return;
   for (uint32_t i = 0; i < count; ++i) {
@@ -2170,8 +2273,123 @@ resource_view GameView(device* dev, resource res, format fmt) {
   return view;
 }
 
+// rr_guides.hlsl's root constants (b0).
+struct GuidesConstants {
+  float world_to_view[3][4];  // TranslatedWorldToView's rows
+  float projection_scale[2];  // ViewToClip[0][0], [1][1]
+  uint32_t size[2];           // the render size
+};
+static_assert(sizeof(GuidesConstants) == 16 * 4);
+
+// Ray Reconstruction's guides for this frame from the G-buffer of the base pass drawn last, into g_rr_guides (under
+// g_dlss_mutex, in the TAA's command list). False, with the reason, when the G-buffer is not there at the color's
+// size. The G-buffer textures go from the states the game's barriers left them in to readable by compute shaders and
+// back; the game's compute state is the caller's to put back (RestoreState).
+bool RunGuidesPass(command_list* cmd, resource depth, format depth_format, uint32_t in_width, uint32_t in_height,
+                   uint32_t render_width, uint32_t render_height, const float view_to_clip[16],
+                   const float translated_world_to_view[16], std::string* why) {
+  device* const dev = cmd->get_device();
+  resource gbuffer[3];
+  for (int i = 0; i < 3; ++i) {
+    gbuffer[i] = {g_gbuffer[i].handle.load()};
+    if (gbuffer[i] == 0) {
+      *why = "no G-buffer seen yet";
+      return false;
+    }
+    const resource_desc d = dev->get_resource_desc(gbuffer[i]);
+    if (d.texture.width != in_width || d.texture.height != in_height) {
+      *why = "the G-buffer is " + std::to_string(d.texture.width) + "x" + std::to_string(d.texture.height) +
+             ", the color " + std::to_string(in_width) + "x" + std::to_string(in_height);
+      return false;
+    }
+  }
+  if (g_rr_failed) {
+    *why = "the guides pass could not be created";
+    return false;
+  }
+  if (g_rr_pipeline == 0) {
+    const pipeline_layout_param params[] = {
+        constant_range{0, 0, 0, sizeof(GuidesConstants) / 4, shader_stage::compute},
+        descriptor_range{0, 0, 0, 4, shader_stage::compute, 1, descriptor_type::texture_shader_resource_view},
+        descriptor_range{0, 0, 0, 3, shader_stage::compute, 1, descriptor_type::texture_unordered_access_view},
+    };
+    shader_desc cs = {};
+    cs.code = kRrGuidesCs;
+    cs.code_size = sizeof(kRrGuidesCs);
+    const pipeline_subobject subobject = {pipeline_subobject_type::compute_shader, 1, &cs};
+    if (!dev->create_pipeline_layout(3, params, &g_rr_layout) ||
+        !dev->create_pipeline(g_rr_layout, 1, &subobject, &g_rr_pipeline)) {
+      g_rr_pipeline = {0};
+      g_rr_failed = true;
+      *why = "the guides pass could not be created";
+      return false;
+    }
+  }
+  if (g_rr_guides[0] != 0) {
+    const resource_desc d = dev->get_resource_desc(g_rr_guides[0]);
+    if (d.texture.width != in_width || d.texture.height != in_height)
+      for (int i = 0; i < 3; ++i) Retire(&g_rr_guides[i], &g_rr_guide_uavs[i]);
+  }
+  static const char* const kNames[3] = {"Persona3ReloadDLSS diffuse albedo", "Persona3ReloadDLSS specular albedo",
+                                        "Persona3ReloadDLSS normals and roughness"};
+  for (int i = 0; i < 3; ++i)
+    if (g_rr_guides[i] == 0 && !CreateTexture(dev, in_width, in_height, format::r16g16b16a16_float, kNames[i],
+                                              &g_rr_guides[i], &g_rr_guide_uavs[i])) {
+      *why = "the guide textures could not be created";
+      return false;
+    }
+  const resource_view srvs[4] = {GameView(dev, gbuffer[0], format::r10g10b10a2_unorm),
+                                 GameView(dev, gbuffer[1], format::b8g8r8a8_unorm),
+                                 GameView(dev, gbuffer[2], format::b8g8r8a8_unorm_srgb),
+                                 GameView(dev, depth, depth_format)};
+  for (const resource_view v : srvs)
+    if (v == 0) {
+      *why = "no views of the G-buffer";
+      return false;
+    }
+
+  GuidesConstants c = {};
+  for (int r = 0; r < 3; ++r)
+    for (int k = 0; k < 4; ++k) c.world_to_view[r][k] = translated_world_to_view[r * 4 + k];
+  c.projection_scale[0] = view_to_clip[0];
+  c.projection_scale[1] = view_to_clip[5];
+  c.size[0] = render_width;
+  c.size[1] = render_height;
+
+  // The G-buffer readable by compute shaders (it is a pixel shader resource after the lights, if the game's barriers
+  // say otherwise it goes there and back).
+  resource_usage states[3];
+  for (int i = 0; i < 3; ++i) {
+    states[i] = static_cast<resource_usage>(g_gbuffer[i].state.load());
+    if ((states[i] & resource_usage::shader_resource_non_pixel) == 0)
+      cmd->barrier(gbuffer[i], states[i], resource_usage::shader_resource);
+  }
+  const resource_usage readable[3] = {resource_usage::shader_resource, resource_usage::shader_resource,
+                                      resource_usage::shader_resource};
+  const resource_usage writable[3] = {resource_usage::unordered_access, resource_usage::unordered_access,
+                                      resource_usage::unordered_access};
+  cmd->barrier(3, g_rr_guides, readable, writable);
+  cmd->bind_pipeline(pipeline_stage::all_compute, g_rr_pipeline);
+  cmd->push_constants(shader_stage::compute, g_rr_layout, 0, 0, sizeof(c) / 4, &c);
+  cmd->push_descriptors(shader_stage::compute, g_rr_layout, 1,
+                        descriptor_table_update{{}, 0, 0, 4, descriptor_type::texture_shader_resource_view, srvs});
+  cmd->push_descriptors(shader_stage::compute, g_rr_layout, 2,
+                        descriptor_table_update{{}, 0, 0, 3, descriptor_type::texture_unordered_access_view,
+                                                g_rr_guide_uavs});
+  cmd->dispatch((render_width + 7) / 8, (render_height + 7) / 8, 1);
+  cmd->barrier(3, g_rr_guides, writable, readable);
+  for (int i = 0; i < 3; ++i)
+    if ((states[i] & resource_usage::shader_resource_non_pixel) == 0)
+      cmd->barrier(gbuffer[i], resource_usage::shader_resource, states[i]);
+  return true;
+}
+
 void OnDestroyResource(device* dev, resource res) {
   ForgetNoiseTexture(res);
+  for (GBufferTexture& g : g_gbuffer) {
+    uint64_t handle = res.handle;
+    g.handle.compare_exchange_strong(handle, 0);
+  }
   std::lock_guard lock(g_view_mutex);
   if (const auto it = g_uavs.find(res.handle); it != g_uavs.end()) {
     dev->destroy_resource_view(it->second);
@@ -2421,16 +2639,25 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
   if (!g_dlss.available() || g_recreate.load() || !EnsurePass(dev, render_width, render_height)) return false;
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
   const bool game_exposure = g_config.game_exposure;
+  const bool want_rr = g_config.ray_reconstruction && g_dlss.ray_reconstruction_available();
+  if (g_config.ray_reconstruction && !g_dlss.ray_reconstruction_available()) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true))
+      Log(reshade::log::level::warning,
+          "Ray Reconstruction is not available (nvngx_dlssd.dll next to nvngx_dlss.dll, an RTX GPU and a recent "
+          "driver); DLSS super resolution instead.");
+  }
   if (g_dlss.has_feature() &&
       (g_dlss.feature_width() != width || g_dlss.feature_height() != height ||
        !g_dlss.accepts(render_width, render_height) || std::fabs(g_dlss.feature_scale() - scale) > 0.01f ||
-       g_dlss.feature_preset() != g_config.preset || g_dlss.feature_auto_exposure() == game_exposure)) {
+       g_dlss.feature_preset() != g_config.preset || g_dlss.feature_auto_exposure() == game_exposure ||
+       g_dlss.feature_ray_reconstruction() != want_rr)) {
     g_recreate = true;  // the old feature may still be in flight; it is released at the present once the GPU is idle
     return false;
   }
   if (!g_dlss.has_feature()) {
     const bool created = g_dlss.Create(native, width, height, render_width, render_height, scale, g_config.preset,
-                                       true, !game_exposure);
+                                       true, !game_exposure, want_rr);
     RestoreState(cmd_list, data);
     if (created) {
       Log(reshade::log::level::info, "Created the DLSS feature: " + g_dlss.status());
@@ -2463,6 +2690,23 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
   cmd_list->dispatch((render_width + 7) / 8, (render_height + 7) / 8, 1);
   cmd_list->barrier(2, ours, writable, readable);
 
+  // Ray Reconstruction's guides and camera.
+  float world_to_view[16] = {}, view_to_clip[16] = {};
+  if (g_dlss.feature_ray_reconstruction()) {
+    RayReconstructionMatrices(c, world_to_view, view_to_clip);
+    std::string guides_why;
+    if (!RunGuidesPass(cmd_list, depth, depth_format, in_width, in_height, render_width, render_height, view_to_clip,
+                       c.translated_world_to_view, &guides_why)) {
+      RestoreState(cmd_list, data);
+      static std::atomic<bool> logged{false};
+      if (!logged.exchange(true))
+        Log(reshade::log::level::warning, "Ray Reconstruction skipped a frame (the game's TAA instead): " + guides_why +
+                                              ".");
+      g_reset = true;
+      return false;
+    }
+  }
+
   const uint64_t frame = g_frame.load();
   p3rdlss::DlssInputs in;
   in.color = reinterpret_cast<ID3D12Resource*>(color.handle);
@@ -2479,6 +2723,14 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
   const bool resumed = g_last_dlss_frame.load() + 2 < frame;
   in.reset = g_reset.exchange(false) || c.camera_cut || resumed;
   in.frame_time_ms = g_frame_time_ms.load();
+  if (g_dlss.feature_ray_reconstruction()) {
+    in.exposure = nullptr;  // Ray Reconstruction takes the pre-exposure only
+    in.diffuse_albedo = reinterpret_cast<ID3D12Resource*>(g_rr_guides[0].handle);
+    in.specular_albedo = reinterpret_cast<ID3D12Resource*>(g_rr_guides[1].handle);
+    in.normals_roughness = reinterpret_cast<ID3D12Resource*>(g_rr_guides[2].handle);
+    std::memcpy(in.world_to_view, world_to_view, sizeof(world_to_view));
+    std::memcpy(in.view_to_clip, view_to_clip, sizeof(view_to_clip));
+  }
   const bool ok = g_dlss.Evaluate(native, in);
   RestoreState(cmd_list, data);
   if (!ok) {
@@ -2502,7 +2754,8 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
                   "\"ssao_blue\": %d, \"ssao_step\": %d, \"ssao_zeroed\": %d, \"stbn_frame\": %llu, "
                   "\"rt\": [%d, %d, %d, %d, %d], \"rt_rays\": %u, \"rt_builds\": %u, "
                   "\"aoc\": %d, \"aoc_replaced\": %d, \"aoskip\": %u, \"aoflags\": %u, \"aofix\": %d, "
-                  "\"aofix_ran\": %d, \"aochars\": %.2f, \"gichars\": %.2f, \"ao_restored\": [%llu, %llu, %llu]}",
+                  "\"aofix_ran\": %d, \"aochars\": %.2f, \"gichars\": %.2f, \"ao_restored\": [%llu, %llu, %llu], "
+                  "\"rr\": %d, \"denoisers\": [%d, %d, %d, %d, %d], \"gipct\": %.0f}",
                   static_cast<unsigned long long>(frame), static_cast<unsigned long long>(dispatch), render_width,
                   render_height, in_width, in_height, width, height, jitter_x, jitter_y, c.pre_exposure,
                   samples != nullptr ? samples[1] : -1, in.reset ? 1 : 0, g_config.mode, g_config.preset,
@@ -2516,7 +2769,15 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
                   g_config.rt_ao_characters.load(), g_gi_characters.load(),
                   static_cast<unsigned long long>(g_ao_restored_after.load()),
                   static_cast<unsigned long long>(g_ao_restored_at_taa.load()),
-                  static_cast<unsigned long long>(g_ao_restore_missed.load()));
+                  static_cast<unsigned long long>(g_ao_restore_missed.load()),
+                  g_dlss.feature_ray_reconstruction() ? 1 : 0, g_denoisers[0].Value(), g_denoisers[1].Value(),
+                  g_denoisers[2].Value(), g_denoisers[3].Value(), g_denoisers[4].Value(),
+                  g_gi_percent.values.load() != nullptr ? g_gi_percent.Value() : -1.0f);
+    if (g_dlss.feature_ray_reconstruction()) {  // the guides, RGBA16F
+      static const char* const kGuideNames[3] = {"rrdiffuse", "rrspecular", "rrnormals"};
+      for (int i = 0; i < 3; ++i)
+        DevTextureCopy(cmd_list, g_rr_guides[i], resource_usage::shader_resource, frame, kGuideNames[i]);
+    }
     DevDumpFrame(cmd_list, color, render_width, render_height, output, width, height, json);
   }
   g_last_dlss_frame = frame;
@@ -2770,6 +3031,31 @@ void StartNvidia(ID3D12Device* device) {
                (v != nullptr ? std::to_string(v[copies - 1]) + (copies == 1 ? " (by reference)" : "") : "not found");
     }
     Log(reshade::log::level::info, "The game's ray tracing variables: " + found + ".");
+    found.clear();
+    for (int i = 0; i < kDenoiserCount; ++i) {
+      int32_t* v = p3rdlss::FindIntConsoleVariable(kDenoiserVariables[i], &g_denoisers[i].detail);
+      int copies = 2;
+      if (v == nullptr) {
+        std::string ref_detail;
+        v = p3rdlss::FindIntConsoleVariableRef(kDenoiserVariables[i], &ref_detail);
+        if (v != nullptr)
+          copies = 1, g_denoisers[i].detail = ref_detail;
+        else
+          g_denoisers[i].detail += "; " + ref_detail;
+      }
+      if (v != nullptr) g_denoisers[i].Found(v, copies);
+      found += std::string(i ? ", " : "") + kDenoiserKeys[i] + " " +
+               (v != nullptr ? std::to_string(v[copies - 1]) + (copies == 1 ? " (by reference)" : "") : "not found");
+    }
+    if (float* const pct = p3rdlss::FindFloatConsoleVariable(L"r.RayTracing.GlobalIllumination.ScreenPercentage",
+                                                             &g_gi_percent.detail);
+        pct != nullptr && std::isfinite(pct[1]) && pct[1] > 0.0f && pct[1] <= 100.0f) {
+      g_gi_percent.Found(pct);
+      found += ", GI screen percentage " + std::to_string(pct[1]);
+    } else {
+      found += ", GI screen percentage not found";
+    }
+    Log(reshade::log::level::info, "Development: the game's denoisers: " + found + ".");
   }
   {
     float* percent = p3rdlss::FindFloatConsoleVariable(L"r.ScreenPercentage", &g_screen_percentage.detail);
@@ -2841,6 +3127,8 @@ void OnDestroyDevice(device* dev) {
   g_screen_percentage.Restore();
   g_ao_levels.Restore();
   for (auto& v : g_rt_vars) v.Restore();
+  for (auto& v : g_denoisers) v.Restore();
+  g_gi_percent.Restore();
   if (g_reflex_ready.exchange(false)) g_reflex.Configure(false, 0);
   if (float* const bias = g_mip_bias_offset.exchange(nullptr)) {
     bias[0] = g_mip_bias_game[0];
@@ -2854,6 +3142,11 @@ void OnDestroyDevice(device* dev) {
   g_retired.clear();
   Retire(&g_motion, &g_motion_uav);
   Retire(&g_exposure, &g_exposure_uav);
+  for (int i = 0; i < 3; ++i) Retire(&g_rr_guides[i], &g_rr_guide_uavs[i]);
+  if (g_rr_pipeline != 0) dev->destroy_pipeline(g_rr_pipeline);
+  if (g_rr_layout != 0) dev->destroy_pipeline_layout(g_rr_layout);
+  g_rr_pipeline = {0};
+  g_rr_layout = {0};
   for (const Retired& r : g_retired) {
     if (r.view != 0) dev->destroy_resource_view(r.view);
     if (r.res != 0) dev->destroy_resource(r.res);
@@ -2935,6 +3228,32 @@ void ApplyEngineVariables() {
       Log(reshade::log::level::info, text);
     }
   }
+  for (int i = 0; i < kDenoiserCount; ++i) {  // development: dev\rt.txt
+    const int mode = g_denoiser_modes[i];
+    static bool overridden[kDenoiserCount] = {};
+    if ((mode >= 0) != overridden[i] && g_denoisers[i].values.load() != nullptr) {
+      overridden[i] = mode >= 0;
+      char text[120];
+      std::snprintf(text, sizeof(text), overridden[i] ? "%ls held at %d." : "%ls back to the game's.",
+                    kDenoiserVariables[i], mode);
+      Log(reshade::log::level::info, text);
+    }
+    g_denoisers[i].Apply(mode >= 0, mode);
+  }
+  {
+    const float pct = g_gi_percent_mode.load();
+    static bool overridden = false;
+    if ((pct > 0.0f) != overridden && g_gi_percent.values.load() != nullptr) {
+      overridden = pct > 0.0f;
+      char text[120];
+      std::snprintf(text, sizeof(text),
+                    overridden ? "r.RayTracing.GlobalIllumination.ScreenPercentage held at %.0f."
+                               : "r.RayTracing.GlobalIllumination.ScreenPercentage back to the game's.",
+                    pct);
+      Log(reshade::log::level::info, text);
+    }
+    g_gi_percent.Apply(pct > 0.0f, pct);
+  }
   const bool dlss = g_config.enabled && g_dlss_available;
   // The jitter phases. The game's own changes of the variable land in [0] first, so [0] keeps its value; the jitter
   // reads [1]. Below 100% the upsampling path multiplies them by 1 / scale^2, and this game keeps the sample index in
@@ -2944,6 +3263,8 @@ void ApplyEngineVariables() {
   // (Ultra Performance 14 x 9 = 125, above NVIDIA's 72).
   if (int32_t* const samples = g_taa_samples.load()) {
     int32_t want = dlss && g_config.jitter_phases > 0 ? g_config.jitter_phases : samples[0];
+    // Ray Reconstruction wants at least 32 positions (its integration guide); the cap below still applies.
+    if (dlss && g_config.ray_reconstruction && want < 32) want = 32;
     const float render_scale = RenderScale();
     if (dlss && g_config.upsampling_path && g_taa_upsampling.load() != nullptr && render_scale < 1.0f)
       want = (std::min)(want, (std::max)(1, static_cast<int32_t>(127.0f * render_scale * render_scale)));
@@ -3302,6 +3623,32 @@ void OnOverlay(effect_runtime*) {
     ImGui::Text("Last frame: %u ray dispatches (the last %ux%u), %u acceleration structure builds (%u top level)",
                 g_rt_rays_last.load(), g_rt_ray_width.load(), g_rt_ray_height.load(), g_rt_builds_last.load(),
                 g_rt_top_last.load());
+    bool rr = g_config.ray_reconstruction;
+    if (ImGui::Checkbox("DLSS Ray Reconstruction in place of super resolution", &rr)) {
+      g_config.ray_reconstruction = rr;
+      Log(reshade::log::level::info, rr ? "Development: Ray Reconstruction on." : "Development: Ray Reconstruction off.");
+    }
+    ImGui::Text("Ray Reconstruction: %s", g_dlss.feature_ray_reconstruction()     ? "running"
+                                          : g_dlss.ray_reconstruction_available() ? "available, not running"
+                                                                                  : "not available");
+    static const char* const kDenoiserModes[] = {"The game's", "Off", "Default", "Screen space"};
+    static const char* const kDenoiserLabels[kDenoiserCount] = {"Reflections denoiser", "AO denoiser",
+                                                                "Shadow denoiser", "Diffuse indirect denoiser",
+                                                                "RT GI denoiser"};
+    for (int i = 0; i < kDenoiserCount; ++i) {
+      int dn_index = g_denoiser_modes[i].load() + 1;
+      ImGui::SetNextItemWidth(120.0f);
+      if (ImGui::Combo(kDenoiserLabels[i], &dn_index, kDenoiserModes, 4)) {
+        g_denoiser_modes[i] = dn_index - 1;
+        Log(reshade::log::level::info,
+            std::string("Development: ") + kDenoiserLabels[i] + " " + kDenoiserModes[dn_index] + ".");
+      }
+      ImGui::SameLine();
+      if (g_denoisers[i].values.load() != nullptr)
+        ImGui::Text("the game's %d, now %d", g_denoisers[i].Game(), g_denoisers[i].Value());
+      else
+        ImGui::TextWrapped("not found: %s", g_denoisers[i].detail.c_str());
+    }
     bool aoc_on = g_aoc_on;
     if (ImGui::Checkbox("The add-on's AO composite (skips pixels, clamps)", &aoc_on)) {
       g_aoc_on = aoc_on;
@@ -3408,8 +3755,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
       reshade::register_event<reshade::addon_event::barrier>(OnBarrier);
       reshade::register_event<reshade::addon_event::dispatch_rays>(OnDispatchRays);
       reshade::register_event<reshade::addon_event::build_acceleration_structure>(OnBuildAccelerationStructure);
-      reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(
-          [](command_list* cmd_list, uint32_t, const resource_view*, resource_view) { DevAoCopy(cmd_list); });
+      reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargets);
       // Native render passes, where the AO fix may not dispatch (Unreal 4.27 does not seem to use them; AoFix checks).
       reshade::register_event<reshade::addon_event::begin_render_pass>(
           [](command_list* cmd_list, uint32_t, const render_pass_render_target_desc*,

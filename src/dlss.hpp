@@ -1,4 +1,5 @@
-// Thin wrapper around NVIDIA NGX for DLSS super resolution on D3D12 (from EldenRingDLSS).
+// Thin wrapper around NVIDIA NGX for DLSS super resolution on D3D12 (from EldenRingDLSS), and DLSS Ray Reconstruction
+// (super resolution that also denoises ray traced lighting, from guide buffers) in its place.
 // SPDX-License-Identifier: MIT
 
 #pragma once
@@ -30,6 +31,14 @@ struct DlssInputs {
   float pre_exposure = 1.0f;           // the exposure the color is already multiplied by
   bool reset = false;
   float frame_time_ms = 0.0f;
+  // Ray Reconstruction's guides at render resolution (top-left corner), readable by compute shaders: the diffuse and
+  // specular albedos and the world space normals with the linear roughness in .w. And the camera: world to view and
+  // view to clip, row major for row vectors (Unreal's convention, which NGX takes).
+  ID3D12Resource* diffuse_albedo = nullptr;
+  ID3D12Resource* specular_albedo = nullptr;
+  ID3D12Resource* normals_roughness = nullptr;
+  float world_to_view[16] = {};
+  float view_to_clip[16] = {};
 };
 
 // The preset NVIDIA's default picks for the quality mode a render scale maps to: "K", "M" or "L".
@@ -44,9 +53,11 @@ class Dlss {
   // Records feature creation on the command list for an output of `width` x `height` and render sizes up to
   // `render_width` x `render_height`. `scale` (render / output size) picks DLSS's quality mode, 1 for DLAA. `hdr`:
   // linear HDR color (before tonemapping). For HDR without `auto_exposure`, every evaluation must pass an exposure
-  // texture.
+  // texture. `ray_reconstruction`: Ray Reconstruction in place of super resolution (NVIDIA's default preset; it
+  // takes no exposure texture, and its evaluations need the guides).
   bool Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t height, uint32_t render_width,
-              uint32_t render_height, float scale, int preset, bool hdr, bool auto_exposure);
+              uint32_t render_height, float scale, int preset, bool hdr, bool auto_exposure,
+              bool ray_reconstruction = false);
   // Releases the feature. The GPU must no longer use it.
   void ReleaseFeature();
   bool Evaluate(ID3D12GraphicsCommandList* cmd, const DlssInputs& inputs);
@@ -62,6 +73,9 @@ class Dlss {
     return width >= min_width_ && height >= min_height_ && width <= max_width_ && height <= max_height_;
   }
   bool feature_auto_exposure() const { return auto_exposure_; }
+  bool feature_ray_reconstruction() const { return ray_reconstruction_; }
+  // Ray Reconstruction is available (nvngx_dlssd.dll found, a supported GPU and driver).
+  bool ray_reconstruction_available() const { return rr_available_; }
   const std::string& status() const { return status_; }
 
  private:
@@ -76,6 +90,8 @@ class Dlss {
   int preset_ = 0;
   uint32_t min_width_ = 0, min_height_ = 0, max_width_ = 0, max_height_ = 0;
   bool auto_exposure_ = true;
+  bool ray_reconstruction_ = false;
+  bool rr_available_ = false;
   std::string status_ = "not initialized";
 };
 

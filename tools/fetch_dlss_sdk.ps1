@@ -8,24 +8,28 @@ $ErrorActionPreference = 'Stop'
 
 $dst = [System.IO.Path]::GetFullPath($Destination)
 $base = "https://raw.githubusercontent.com/NVIDIA/DLSS/$Version"
-# Complete include closure for the D3D12 super resolution helpers at the pinned SDK version. No GitHub CLI or login
-# is needed.
+# Complete include closure for the D3D12 super resolution and ray reconstruction helpers at the pinned SDK version.
+# No GitHub CLI or login is needed.
 $headers = @(
   'nvsdk_ngx.h', 'nvsdk_ngx_defs.h', 'nvsdk_ngx_params.h', 'nvsdk_ngx_loader.h',
-  'nvsdk_ngx_helpers.h', 'nvsdk_ngx_helpers_d3d.h', 'nvsdk_ngx_helpers_cuda.h'
+  'nvsdk_ngx_helpers.h', 'nvsdk_ngx_helpers_d3d.h', 'nvsdk_ngx_helpers_cuda.h',
+  'nvsdk_ngx_defs_dlssd.h', 'nvsdk_ngx_params_dlssd.h', 'nvsdk_ngx_helpers_dlssd.h', 'nvsdk_ngx_helpers_dlssd_d3d.h',
+  'nvsdk_ngx_helpers_dlssd_cuda.h'
 )
 $files = @{
   'LICENSE.txt' = 'LICENSE.txt'
   'lib/Windows_x86_64/x64/nvsdk_ngx_s.lib' = 'lib/nvsdk_ngx_s.lib'
   'lib/Windows_x86_64/rel/nvngx_dlss.dll' = 'bin/rel/nvngx_dlss.dll'
   'lib/Windows_x86_64/dev/nvngx_dlss.dll' = 'bin/dev/nvngx_dlss.dll'
+  'lib/Windows_x86_64/rel/nvngx_dlssd.dll' = 'bin/rel/nvngx_dlssd.dll'  # ray reconstruction
+  'doc/DLSS-RR Integration Guide.pdf' = 'doc/DLSS-RR Integration Guide.pdf'
 }
 foreach ($h in $headers) { $files["include/$h"] = "include/$h" }
 
 foreach ($src in $files.Keys) {
   $out = Join-Path $dst $files[$src]
   New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
-  Invoke-WebRequest -Uri "$base/$src" -OutFile $out -UseBasicParsing
+  Invoke-WebRequest -Uri ("$base/" + ($src -replace ' ', '%20')) -OutFile $out -UseBasicParsing
 }
 Set-Content -Path (Join-Path $dst 'VERSION') -Value $Version
 Get-ChildItem $dst -Recurse -File | Select-Object @{n = 'File'; e = { $_.FullName.Substring((Resolve-Path $dst).Path.Length + 1) } }, Length

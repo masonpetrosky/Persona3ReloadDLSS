@@ -96,3 +96,6 @@ target_sources(Persona3ReloadDLSS PRIVATE ${SHADER_DIR}/kRtAoCompositePs.h)
 # Development: the pass that corrects the ray traced AO texture in place before the composite (rt_ao_fix.hlsl).
 dxil_shader(kRtAoFixCs rt_ao_fix.hlsl cs_6_0 main)
 target_sources(Persona3ReloadDLSS PRIVATE ${SHADER_DIR}/kRtAoFixCs.h)
+# DLSS Ray Reconstruction's guide buffers from the G-buffer (rr_guides.hlsl).
+dxil_shader(kRrGuidesCs rr_guides.hlsl cs_6_0 main)
+target_sources(Persona3ReloadDLSS PRIVATE ${SHADER_DIR}/kRrGuidesCs.h)

@@ -3,6 +3,7 @@
 #   Persona3ReloadDLSS.addon64            the add-on (build\)
 #   Persona3ReloadDLSS.ini                its settings, written only when missing
 #   Persona3ReloadDLSS\nvngx_dlss.dll     NVIDIA's release DLSS DLL; with -Dev the developer DLL (watermark, more logs)
+#   Persona3ReloadDLSS\nvngx_dlssd.dll    NVIDIA's release DLSS Ray Reconstruction DLL
 # Files it replaces are copied first to Backups\Persona3Reload\<date>-before-dlss-<time> beside the Projects folder,
 # with a listing of the folder. -Uninstall removes the add-on's files and folder again (NGX's logs included). The
 # game has to be closed.
@@ -20,13 +21,14 @@ $addon = Join-Path $Win64 'Persona3ReloadDLSS.addon64'
 $ini = Join-Path $Win64 'Persona3ReloadDLSS.ini'
 $data = Join-Path $Win64 'Persona3ReloadDLSS'
 $dll = Join-Path $data 'nvngx_dlss.dll'
+$rrDll = Join-Path $data 'nvngx_dlssd.dll'
 
 # Copies what is about to change, and a listing of the folder, into a fresh backup folder.
 $backup = Join-Path $root "..\..\Backups\Persona3Reload\$(Get-Date -Format 'yyyy-MM-dd')-before-dlss-$(Get-Date -Format 'HHmmss')"
 New-Item -ItemType Directory -Force $backup | Out-Null
 Get-ChildItem $Win64 -Recurse | Select-Object FullName, Length, LastWriteTime |
   Format-Table -AutoSize | Out-String -Width 400 | Set-Content (Join-Path $backup 'Win64-listing.txt')
-foreach ($file in $addon, $ini, $dll) {
+foreach ($file in $addon, $ini, $dll, $rrDll) {
   if (Test-Path $file) { Copy-Item $file $backup }
 }
 Write-Host "Backup: $((Resolve-Path $backup).Path)"
@@ -45,11 +47,13 @@ if ((Get-Item (Join-Path $Win64 'dxgi.dll') -ErrorAction SilentlyContinue).Versi
 $build = Join-Path $root 'build\Persona3ReloadDLSS.addon64'
 $dlssBuild = if ($Dev) { 'dev' } else { 'rel' }
 $source = Join-Path $root "third_party\dlss\bin\$dlssBuild\nvngx_dlss.dll"
+$rrSource = Join-Path $root 'third_party\dlss\bin\rel\nvngx_dlssd.dll'
 foreach ($file in $build, $source) {
   if (-not (Test-Path $file)) { throw "$file is missing; run build.ps1 first." }
 }
 New-Item -ItemType Directory -Force $data | Out-Null
 Copy-Item $build $addon -Force
 Copy-Item $source $dll -Force
+if (Test-Path $rrSource) { Copy-Item $rrSource $rrDll -Force }
 if (-not (Test-Path $ini)) { Copy-Item (Join-Path $root 'package\Persona3ReloadDLSS.ini') $ini }
 Write-Host "Installed into $Win64 (DLSS DLL: $dlssBuild)."
