@@ -11,6 +11,10 @@
   corrects the AO texture right before the game uses it: the characters (and other movable objects) keep
   `RayTracedAOCharacters` of the occlusion (0.35 by default, about SSAO's strength on them; 0.5 at most), and the
   original goes back for the denoiser's next frame. About 0.8 ms a frame at Performance in Paulownia Mall.
+- Ray-traced GI (`RayTracedGI`, off by default): global illumination from the game's ray tracing by final gather,
+  at about 2.2 ms a frame at Performance (brute force costs 5.6 ms and looked no better). The game's own ray-traced GI
+  made the characters glow: under it its composite takes the AO from another texture, which went through the same
+  character pass division; the add-on's AO correction now runs there too, and the characters keep all of the GI.
 - Ray-traced translucency (`RayTracedTranslucency`, off by default): glass and other see-through surfaces from the
   game's ray tracing, at about 0.6 ms a frame.
 

@@ -181,6 +181,10 @@ struct Config {
   // character pass divides their color by the square root of the AO, made for SSAO's 0.5 to 1 (AoFix below). 0.35
   // matches SSAO's strength on them in Paulownia Mall.
   std::atomic<float> rt_ao_characters{0.35f};
+  // Global illumination from ray tracing, by final gather (r.RayTracing.GlobalIllumination held at 2; 1 would be the
+  // brute force method, 2.5 times as expensive for no visible gain in Paulownia Mall). The characters keep all of it:
+  // what broke them under it was the AO (AoFix runs at the GI composite too).
+  std::atomic<bool> rt_gi{false};
   // The same for translucency (r.RayTracing.Translucency held at 1; the game's -1 leaves it to the post process).
   std::atomic<bool> rt_translucency{false};
   // Development: frame and shader dumps for offline analysis (DevDump below), read at load.
@@ -448,6 +452,7 @@ void LoadConfig() {
   g_config.rt_shadows = ReadInt(L"RayTracedShadows", 0) != 0;
   g_config.rt_ao = ReadInt(L"RayTracedAO", 0) != 0;
   g_config.rt_ao_characters = std::clamp(ReadFloat(L"RayTracedAOCharacters", 0.35f), 0.0f, 0.5f);
+  g_config.rt_gi = ReadInt(L"RayTracedGI", 0) != 0;
   g_config.rt_translucency = ReadInt(L"RayTracedTranslucency", 0) != 0;
   g_config.game_exposure = ReadInt(L"GameExposure", 1) != 0;
   g_config.motion_mode = std::clamp(ReadInt(L"MotionVectors", 0), 0, 2);
@@ -469,6 +474,7 @@ void SaveConfig() {
   WriteInt(L"RayTracedShadows", g_config.rt_shadows);
   WriteInt(L"RayTracedAO", g_config.rt_ao);
   WriteFloat(L"RayTracedAOCharacters", g_config.rt_ao_characters);
+  WriteInt(L"RayTracedGI", g_config.rt_gi);
   WriteInt(L"RayTracedTranslucency", g_config.rt_translucency);
   for (const wchar_t* const test_key : {L"SsaoNoise", L"SsaoNoiseFix"})  // test builds' keys
     WritePrivateProfileStringW(L"Persona3ReloadDLSS", test_key, nullptr, g_ini_path.c_str());
@@ -2913,6 +2919,7 @@ void ApplyEngineVariables() {
     int mode = g_rt_modes[i];  // development: the overlay's or dev\rt.txt's switch, -1 for none
     if (mode < 0 && i == kRtShadows && g_config.rt_shadows) mode = 1;
     if (mode < 0 && i == kRtAo && g_config.rt_ao) mode = 1;
+    if (mode < 0 && i == kRtGi && g_config.rt_gi) mode = 2;  // final gather
     if (mode < 0 && i == kRtTranslucency && g_config.rt_translucency) mode = 1;
     static bool overridden[kRtCount] = {};
     if ((mode >= 0) != overridden[i] && g_rt_vars[i].values.load() != nullptr) {
@@ -3138,6 +3145,17 @@ void OnOverlay(effect_runtime*) {
   ImGui::EndDisabled();
   ImGui::SetItemTooltip("How much of the ray traced occlusion the characters (and other movable objects) keep: 0 "
                         "none, 0.35 about SSAO's strength on them, 0.5 at most (the toon shading's limit).");
+  bool rt_gi = g_config.rt_gi;
+  ImGui::BeginDisabled(g_rt_vars[kRtGi].values.load() == nullptr);
+  if (ImGui::Checkbox("Ray-traced GI", &rt_gi)) {
+    g_config.rt_gi = rt_gi;
+    SaveConfig();
+  }
+  ImGui::EndDisabled();
+  ImGui::SetItemTooltip("Global illumination from the game's own ray tracing (final gather): light bouncing off "
+                        "lit surfaces onto what faces away from the lights, such as a lit sign onto the pillar beside "
+                        "it. Subtle in brightly lit places. Costs about 2.2 ms a frame in Paulownia Mall at "
+                        "Performance on an RTX 5070 Ti. Needs a ray tracing (RTX) card.");
   bool rt_translucency = g_config.rt_translucency;
   ImGui::BeginDisabled(g_rt_vars[kRtTranslucency].values.load() == nullptr);
   if (ImGui::Checkbox("Ray-traced translucency", &rt_translucency)) {
@@ -3247,6 +3265,9 @@ void OnOverlay(effect_runtime*) {
                 static_cast<unsigned long long>(g_ao_restored_at_taa.load()),
                 static_cast<unsigned long long>(g_ao_restore_missed.load()));
   }
+  if (g_config.rt_gi && g_rt_vars[kRtGi].values.load() != nullptr)
+    ImGui::Text("Ray-traced GI: r.RayTracing.GlobalIllumination %d (the game's %d; 2 is final gather)",
+                g_rt_vars[kRtGi].Value(), g_rt_vars[kRtGi].Game());
   if (g_config.rt_translucency && g_rt_vars[kRtTranslucency].values.load() != nullptr)
     ImGui::Text("Ray-traced translucency: r.RayTracing.Translucency %d (the game's %d)",
                 g_rt_vars[kRtTranslucency].Value(), g_rt_vars[kRtTranslucency].Game());

@@ -40,6 +40,8 @@ Using it
   - Ray-traced AO: off by default. Ambient occlusion from the game's ray tracing instead of SSAO, deeper in
     corners and creases, at about 0.8 ms a frame. The characters keep a share of it (RayTracedAOCharacters, 0.35),
     as the game's toon shading only works with SSAO's range. Needs an RTX card.
+  - Ray-traced GI: off by default. Light bouncing off lit surfaces from the game's ray tracing (final gather),
+    subtle in brightly lit places, at about 2.2 ms a frame. Needs an RTX card.
   - Ray-traced translucency: off by default. Glass and other see-through surfaces from the game's ray tracing,
     with ray-traced reflections and refraction, at about 0.6 ms a frame. Needs an RTX card.
 - ReShade.log in P3R\Binaries\Win64 has the add-on's messages, prefixed [P3RDLSS].

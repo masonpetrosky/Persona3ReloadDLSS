@@ -344,3 +344,20 @@ shaders, DLSS's input and output, the SSAO pass's output, a one-frame pass trace
   - Ray traced AO against SSAO on the static scene (luminance ratio of frame dumps, characters masked out): median
     1.00, 5th percentile 0.62, 95th 1.26; darker in creases, ledges, window frames and pillar edges, lighter on open
     walls where SSAO darkens a little.
+- Ray traced GI (2026-11-05, Paulownia Mall, `captures/shots/2026-11-05-gi`; ray traced AO, shadows, translucency and
+  the game's reflections on):
+  - `r.RayTracing.GlobalIllumination`: -1 the post process volume's, 0 off, 1 brute force, 2 final gather (the help
+    text in the executable); the 4.27 set of `.SamplesPerPixel`, `.MaxBounces`, `.ScreenPercentage` (50),
+    `.MaxLightCount`, `.Lights.*` and `.FinalGather.*` is there too.
+  - It adds a 960x540 ray pass (brute force; final gather three), three denoiser passes (`aeec89b8`, `e1442b85`,
+    `15e25ad9`) and swaps the AO composite for its GI permutation (PS `97b1c439`): scene color × AO (t2, RGBA16F
+    1920x1080) + GI (t3, RGBA16F 1920x1080) × diffuse color (base color × (1 − metallic), from GBufferB t0 and
+    GBufferC t1). The add-on's AO correction did not run there, so the characters went through the character pass's
+    division with the raw AO again: the orange-gold glow of the first session was that, amplifying the bounce light.
+  - With the correction at the GI composite too, the characters look right with all of the GI (the GI is 1 to 2% of
+    their brightness on average); a share for them (`gichars=` in dev\rt.txt) is not needed.
+  - Cost at Performance (GPU busy): GI off 9.33 ms (105 fps), final gather 11.56 ms (85 fps, +2.2 ms), brute force
+    14.97 ms (66 fps, +5.6 ms). The static scene against GI off: median 1.012 to 1.014; 3.5% of 32x32 blocks 10% or more
+    brighter; the strongest are dim surfaces facing away from the lights (the fountain's upper bowl, 1.5x; a pillar
+    beside a lit sign, 1.9x with final gather). Single GI fireflies (up to 10) come out of DLSS at ordinary values.
+  - Setting `RayTracedGI` (final gather, off by default).
