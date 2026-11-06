@@ -303,6 +303,7 @@ constexpr const char* kRtLabels[kRtCount] = {"RT reflections", "RT ambient occlu
 constexpr const char* kRtKeys[kRtCount] = {"refl", "ao", "shadows", "gi", "transl"};
 constexpr int kRtAo = 1;            // r.RayTracing.AmbientOcclusion, also the RayTracedAO setting
 constexpr int kRtShadows = 2;       // r.RayTracing.Shadows, also the RayTracedShadows setting
+constexpr int kRtGi = 3;            // r.RayTracing.GlobalIllumination: 1 brute force, 2 final gather
 constexpr int kRtTranslucency = 4;  // r.RayTracing.Translucency, also the RayTracedTranslucency setting
 EngineVariable<int32_t> g_rt_vars[kRtCount];
 std::atomic<int> g_rt_modes[kRtCount] = {-1, -1, -1, -1, -1};
@@ -327,6 +328,9 @@ std::atomic<uint64_t> g_aoc_mask{0};  // the AO texture the composite read last 
 constexpr uint32_t kAoFixControl = 0x4000u << 16;  // rt_ao_fix.hlsl: the pixels without flag 0x40
 std::atomic<bool> g_aofix_on{true};
 std::atomic<bool> g_aofix_ran{false};  // it ran at the last composite draw
+// Development: under ray traced GI, the share of the GI the characters (and other movable objects) keep; 1 leaves the
+// GI alone (dev\rt.txt gichars=).
+std::atomic<float> g_gi_characters{1.0f};
 std::atomic<int> g_ao_restore_armed{0};  // command lists whose next command puts the AO texture back
 std::atomic<bool> g_dev_no_ssao{false};
 
@@ -667,8 +671,14 @@ void AocPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipe
                  pipeline p);                                                                  // below
 void ForgetAocPipeline(device* dev, pipeline p);                                               // below
 std::string DevAoBindings(command_list* cmd, bool compute);                                    // below
-bool AoFix(command_list* cmd, CmdData& data, resource gbuffer, resource mask, uint32_t control,
-           float share);                                                                       // below
+// A texture AoFix corrects in place.
+struct FixTarget {
+  resource texture = {0};
+  float share = 1.0f;
+  uint32_t mode = 0;  // rt_ao_fix.hlsl: 0 ambient occlusion, 1 global illumination
+};
+bool AoFix(command_list* cmd, CmdData& data, resource gbuffer, const FixTarget* targets, uint32_t count,
+           uint32_t control);                                                                  // below
 void AoRestoreAtNextCommand(command_list* cmd);                                                // below
 void AoCharacterPassDraw(command_list* cmd);                                                   // below
 
@@ -828,12 +838,15 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
         g_aoc_skip = kAocSkipDefault;
         g_aoc_flags = kAocFlagsDefault;
         g_aofix_on = true;
+        g_gi_characters = 1.0f;
       }
-      for (int i = 0; i < kRtCount; ++i) {
+      for (int i = 0; i < kRtCount; ++i) {  // gi also takes 2, final gather (1 is brute force)
         const std::string key = std::string(kRtKeys[i]) + "=";
         if (const char* const at = std::strstr(text, key.c_str()))
-          g_rt_modes[i] = std::clamp(std::atoi(at + key.size()), -1, 1);
+          g_rt_modes[i] = std::clamp(std::atoi(at + key.size()), -1, i == kRtGi ? 2 : 1);
       }
+      if (const char* const at = std::strstr(text, "gichars="))
+        g_gi_characters = std::clamp(static_cast<float>(std::atof(at + 8)), 0.0f, 1.0f);
       if (const char* const at = std::strstr(text, "aoc=")) g_aoc_on = std::atoi(at + 4) != 0;
       if (const char* const at = std::strstr(text, "aoskip="))
         g_aoc_skip = static_cast<uint32_t>(std::strtoul(at + 7, nullptr, 0)) & 0xFFFEu;
@@ -845,11 +858,12 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
       std::string modes;
       for (int i = 0; i < kRtCount; ++i)
         modes += std::string(i ? ", " : "") + kRtKeys[i] + " " + std::to_string(g_rt_modes[i].load());
-      char aoc[160];
+      char aoc[200];
       std::snprintf(aoc, sizeof(aoc),
-                    ", the add-on's AO composite %s, skipping 0x%04x, flag test 0x%04x, AO fix %s, characters %.2f",
+                    ", the add-on's AO composite %s, skipping 0x%04x, flag test 0x%04x, fix %s, characters' AO %.2f "
+                    "and GI %.2f",
                     g_aoc_on ? "on" : "off", g_aoc_skip.load(), g_aoc_flags.load(), g_aofix_on ? "on" : "off",
-                    g_config.rt_ao_characters.load());
+                    g_config.rt_ao_characters.load(), g_gi_characters.load());
       Log(reshade::log::level::info, "Development: ray tracing " + modes + aoc + " (dev\\rt.txt).");
     }
   }
@@ -1599,52 +1613,88 @@ constexpr Digest kCharacterPassDigest = {0x0c, 0xe7, 0x2b, 0xea, 0x24, 0x72, 0x9
 std::array<std::atomic<uint64_t>, kAocSlots> g_charpass;  // its pipelines
 std::atomic<uint32_t> g_charpass_count{0};
 
-// The ray traced AO texture as the denoiser made it, copied at the composite before AoFix changes it, and copied back
-// after the character pass (AoRestore): the texture is also the denoiser's history for the next frame, which would
-// otherwise drift toward no occlusion on the characters. One copy per size and format (the dorm's planar reflection
-// renders the scene a second time at another size). Ours, kept in copy_source between uses.
+// The ray traced textures as their denoisers made them (the AO, and the GI under ray traced GI), copied at the composite
+// before AoFix changes them, and copied back after the character pass (AoRestore): each is also its denoiser's history
+// for the next frame, which would otherwise drift on the characters. One copy per role, size and format (the dorm's
+// planar reflection renders the scene a second time at another size). Ours, kept in copy_source between uses.
+constexpr uint32_t kRoleAo = 0, kRoleGi = 1;
 struct AoBackupTexture {
   resource res = {0};
   uint32_t width = 0, height = 0;
   format fmt = format::unknown;
+  uint32_t role = kRoleAo;
   uint64_t used = 0;  // g_frame when last used
 };
+struct PendingRestore {
+  resource target = {0};  // the game's texture
+  resource from = {0};    // its copy
+};
 std::mutex g_ao_backup_mutex;
-std::array<AoBackupTexture, 2> g_ao_backups;
-std::atomic<uint64_t> g_ao_restore{0};    // the AO texture to put back, 0 for none
-std::atomic<uint64_t> g_ao_restore_from{0};  // its copy
+std::array<AoBackupTexture, 4> g_ao_backups;
+std::array<PendingRestore, 2> g_ao_pending;  // under g_ao_backup_mutex
+std::atomic<uint32_t> g_ao_restore{0};       // how many of g_ao_pending wait to go back
 std::atomic<uint64_t> g_ao_restored_after{0}, g_ao_restored_at_taa{0}, g_ao_restore_missed{0};  // counts
 std::atomic<uint64_t> g_ao_fixes{0};  // composites AoFix ran before
 
-// From OnInitPipeline: the game's character pass pipelines noted, and a copy of the game's composite pipeline with the
-// add-on's pixel shader (development).
+// The game's composite under ray traced GI (pixel shader 97b1c439..., the same pass's GI permutation): it multiplies
+// the scene color by the AO (t2) like the AO-only one, and adds the denoised GI (t3) times the diffuse color (from
+// GBufferB t0 and GBufferC t1). Its pipelines.
+constexpr Digest kGiCompositeDigest = {0x97, 0xb1, 0xc4, 0x39, 0x71, 0xdf, 0x1d, 0x78,
+                                       0x38, 0x65, 0xe3, 0x74, 0x79, 0x91, 0x91, 0x9e};
+std::array<std::atomic<uint64_t>, kAocSlots> g_gic;
+std::atomic<uint32_t> g_gic_count{0};
+std::atomic<uint64_t> g_gic_mask{0};  // the GI texture the GI composite read last, for the pass trace
+
+using PipelineSlots = std::array<std::atomic<uint64_t>, kAocSlots>;
+
+// Notes a game pipeline in `slots` (the character pass's, the GI composite's), logged as `what`.
+void NotePipeline(PipelineSlots& slots, std::atomic<uint32_t>& count, pipeline p, const char* what) {
+  std::lock_guard lock(g_aoc_mutex);
+  const uint32_t used = count.load();
+  uint32_t slot = used < kAocSlots ? used : kAocSlots;
+  for (uint32_t s = 0; s < used; ++s) {
+    if (slots[s].load() == 0) {
+      slot = s;
+      break;
+    }
+  }
+  char text[120];
+  if (slot == kAocSlots) {
+    std::snprintf(text, sizeof(text), "Ray traced lighting: no slot left for another %s pipeline.", what);
+    Log(reshade::log::level::warning, text);
+    return;
+  }
+  slots[slot] = p.handle;
+  if (slot == used) count = used + 1;
+  std::snprintf(text, sizeof(text), "Ray traced lighting: the game's %s is pipeline %llx.", what,
+                static_cast<unsigned long long>(p.handle));
+  Log(reshade::log::level::info, text);
+}
+
+bool InSlots(const PipelineSlots& slots, const std::atomic<uint32_t>& count, pipeline p) {
+  const uint32_t used = count.load(std::memory_order_relaxed);
+  for (uint32_t s = 0; s < used; ++s)
+    if (slots[s].load(std::memory_order_relaxed) == p.handle) return true;
+  return false;
+}
+
+void ForgetInSlots(PipelineSlots& slots, const std::atomic<uint32_t>& count, pipeline p) {
+  const uint32_t used = count.load();
+  for (uint32_t s = 0; s < used; ++s) {
+    uint64_t handle = p.handle;
+    slots[s].compare_exchange_strong(handle, 0);
+  }
+}
+
+// From OnInitPipeline: the game's character pass and GI composite pipelines noted, and a copy of the game's AO composite
+// pipeline with the add-on's pixel shader (development).
 void AocPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* subobjects, pipeline p) {
   for (uint32_t i = 0; i < count; ++i) {
     if (subobjects[i].type != pipeline_subobject_type::pixel_shader || subobjects[i].data == nullptr) continue;
     Digest digest = {};
     if (!DxilDigest(static_cast<const shader_desc*>(subobjects[i].data), &digest)) return;
-    if (digest == kCharacterPassDigest) {
-      std::lock_guard lock(g_aoc_mutex);
-      const uint32_t used = g_charpass_count.load();
-      uint32_t slot = used < kAocSlots ? used : kAocSlots;
-      for (uint32_t s = 0; s < used; ++s) {
-        if (g_charpass[s].load() == 0) {
-          slot = s;
-          break;
-        }
-      }
-      if (slot == kAocSlots) {
-        Log(reshade::log::level::warning, "Ray traced AO: no slot left for another character pass pipeline.");
-        return;
-      }
-      g_charpass[slot] = p.handle;
-      if (slot == used) g_charpass_count = used + 1;
-      char text[120];
-      std::snprintf(text, sizeof(text), "Ray traced AO: the game's character pass is pipeline %llx.",
-                    static_cast<unsigned long long>(p.handle));
-      Log(reshade::log::level::info, text);
-      return;
-    }
+    if (digest == kCharacterPassDigest) return NotePipeline(g_charpass, g_charpass_count, p, "character pass");
+    if (digest == kGiCompositeDigest) return NotePipeline(g_gic, g_gic_count, p, "GI composite");
     if (digest != kRtAoCompositeDigest) return;
     std::vector<pipeline_subobject> objects(subobjects, subobjects + count);
     shader_desc ps = {};
@@ -1706,30 +1756,21 @@ void ForgetAocPipeline(device* dev, pipeline p) {
     g_aoc[s].game = 0;
     if (ours != 0) dev->destroy_pipeline(ours);
   }
-  const uint32_t passes = g_charpass_count.load();
-  for (uint32_t s = 0; s < passes; ++s) {
-    uint64_t handle = p.handle;
-    g_charpass[s].compare_exchange_strong(handle, 0);
-  }
+  ForgetInSlots(g_charpass, g_charpass_count, p);
+  ForgetInSlots(g_gic, g_gic_count, p);
 }
 
-bool IsCharacterPass(pipeline p) {
-  const uint32_t used = g_charpass_count.load(std::memory_order_relaxed);
-  for (uint32_t s = 0; s < used; ++s)
-    if (g_charpass[s].load(std::memory_order_relaxed) == p.handle) return true;
-  return false;
-}
-
-// Copies the ray traced AO texture `mask` (a pixel shader resource at the composite) into a backup of its size and
-// format, for AoRestore. False when there is no backup.
-bool AoBackup(command_list* cmd, resource mask) {
+// Copies a ray traced texture `texture` (a pixel shader resource at the composite) into a backup of its role, size and
+// format, for AoRestore. The backup, or 0 when there is none.
+resource AoBackup(command_list* cmd, resource texture, uint32_t role) {
   device* const dev = cmd->get_device();
-  const resource_desc md = dev->get_resource_desc(mask);
+  const resource_desc md = dev->get_resource_desc(texture);
   const uint64_t frame = g_frame.load();
   std::lock_guard lock(g_ao_backup_mutex);
   AoBackupTexture* slot = nullptr;
   for (AoBackupTexture& b : g_ao_backups)
-    if (b.res != 0 && b.width == md.texture.width && b.height == md.texture.height && b.fmt == md.texture.format)
+    if (b.res != 0 && b.role == role && b.width == md.texture.width && b.height == md.texture.height &&
+        b.fmt == md.texture.format)
       slot = &b;
   if (slot == nullptr) {  // a new size or format: the copy used least recently makes way
     slot = &g_ao_backups[0];
@@ -1746,41 +1787,52 @@ bool AoBackup(command_list* cmd, resource mask) {
     desc.flags = resource_flags::none;
     if (!dev->create_resource(desc, nullptr, resource_usage::copy_source, &slot->res)) {
       slot->res = {0};
-      return false;
+      return {0};
     }
-    dev->set_resource_name(slot->res, "Persona3ReloadDLSS ray traced AO backup");
+    dev->set_resource_name(slot->res, role == kRoleAo ? "Persona3ReloadDLSS ray traced AO backup"
+                                                      : "Persona3ReloadDLSS ray traced GI backup");
     slot->width = md.texture.width;
     slot->height = md.texture.height;
     slot->fmt = md.texture.format;
+    slot->role = role;
   }
   slot->used = frame;
   cmd->barrier(slot->res, resource_usage::copy_source, resource_usage::copy_dest);
-  cmd->barrier(mask, resource_usage::shader_resource, resource_usage::copy_source);
-  cmd->copy_resource(mask, slot->res);
-  cmd->barrier(mask, resource_usage::copy_source, resource_usage::shader_resource);
+  cmd->barrier(texture, resource_usage::shader_resource, resource_usage::copy_source);
+  cmd->copy_resource(texture, slot->res);
+  cmd->barrier(texture, resource_usage::copy_source, resource_usage::shader_resource);
   cmd->barrier(slot->res, resource_usage::copy_dest, resource_usage::copy_source);
-  g_ao_restore_from = slot->res.handle;
-  return true;
+  return slot->res;
 }
 
-// Puts the AO texture AoFix changed back from its backup (it is a pixel shader resource after its last reader).
+// The textures AoFix changed at this composite, to put back after their last reader.
+void AoAddPending(const PendingRestore* restores, uint32_t count) {
+  std::lock_guard lock(g_ao_backup_mutex);
+  const uint32_t n = std::min<uint32_t>(count, static_cast<uint32_t>(g_ao_pending.size()));
+  for (uint32_t i = 0; i < n; ++i) g_ao_pending[i] = restores[i];
+  g_ao_restore = n;
+}
+
+// Puts the textures AoFix changed back from their backups (pixel shader resources after their last reader).
 bool AoRestore(command_list* cmd) {
   std::lock_guard lock(g_ao_backup_mutex);
-  const uint64_t target = g_ao_restore.exchange(0);
-  const uint64_t from = g_ao_restore_from.load();
-  if (target == 0 || from == 0) return false;
-  const resource ao = {target}, backup = {from};
-  cmd->barrier(ao, resource_usage::shader_resource, resource_usage::copy_dest);
-  cmd->copy_resource(backup, ao);
-  cmd->barrier(ao, resource_usage::copy_dest, resource_usage::shader_resource);
-  return true;
+  const uint32_t n = g_ao_restore.exchange(0);
+  for (uint32_t i = 0; i < n && i < g_ao_pending.size(); ++i) {
+    const PendingRestore r = g_ao_pending[i];
+    g_ao_pending[i] = PendingRestore();
+    if (r.target == 0 || r.from == 0) continue;
+    cmd->barrier(r.target, resource_usage::shader_resource, resource_usage::copy_dest);
+    cmd->copy_resource(r.from, r.target);
+    cmd->barrier(r.target, resource_usage::copy_dest, resource_usage::shader_resource);
+  }
+  return n != 0;
 }
 
-// At a draw: the character pass marks its command list, whose next command puts the AO texture back.
+// At a draw: the character pass marks its command list, whose next command puts the textures back.
 void AoCharacterPassDraw(command_list* cmd) {
   if (g_ao_restore.load(std::memory_order_relaxed) == 0) return;
   auto* const data = cmd->get_private_data<CmdData>();
-  if (data == nullptr || data->ao_restore_next || !IsCharacterPass(data->current)) return;
+  if (data == nullptr || data->ao_restore_next || !InSlots(g_charpass, g_charpass_count, data->current)) return;
   data->ao_restore_next = true;
   ++g_ao_restore_armed;
 }
@@ -1824,13 +1876,15 @@ bool WritePixelShaderCbv(device* dev, const CmdData& data, uint32_t reg, uint32_
 }
 
 // Development: the composite's inputs and target of a frame being dumped (at its draw, before it runs):
-// <frame>_gbufferb_* (t0, GBufferB: shading model ID and flags in .a), <frame>_aomask_* (t1, the AO it applies) and
-// <frame>_beforeaoc_* (its render target, the scene color before the composite), each in its own format; the target
-// again after the composite (<frame>_afteraoc_*, DevAoCopy at the next command).
-void DevCompositeCopies(command_list* cmd, CmdData& data, resource gbuffer, resource mask) {
+// <frame>_gbufferb_* (GBufferB: shading model ID and flags in .a), <frame>_aomask_* (the AO it applies),
+// <frame>_gimask_* (under ray traced GI, the GI it adds) and <frame>_beforeaoc_* (its render target, the scene color
+// before the composite), each in its own format; the target again after the composite (<frame>_afteraoc_*, DevAoCopy
+// at the next command).
+void DevCompositeCopies(command_list* cmd, CmdData& data, resource gbuffer, resource mask, resource gitex) {
   const uint64_t frame = g_frame.load();
   if (gbuffer != 0) DevTextureCopy(cmd, gbuffer, resource_usage::shader_resource, frame, "gbufferb");
   if (mask != 0) DevTextureCopy(cmd, mask, resource_usage::shader_resource, frame, "aomask");
+  if (gitex != 0) DevTextureCopy(cmd, gitex, resource_usage::shader_resource, frame, "gimask");
   auto* const state = cmd->get_private_data<state_tracking>();
   if (state == nullptr || state->render_targets.empty() || state->render_targets[0] == 0) return;
   const resource target = cmd->get_device()->get_resource_from_view(state->render_targets[0]);
@@ -1843,10 +1897,12 @@ void DevCompositeCopies(command_list* cmd, CmdData& data, resource gbuffer, reso
 }
 
 // Development, for the pass trace: the registers where this draw (pixel shader) or dispatch (compute or ray tracing
-// root signature) binds the AO texture the composite read last, as " ao=t<n>" (shader resource) or " ao=u<n>".
+// root signature) binds the AO texture the composite read last, as " ao=t<n>" (shader resource) or " ao=u<n>", and
+// the GI texture the GI composite read last, as " gi=t<n>" or " gi=u<n>".
 std::string DevAoBindings(command_list* cmd, bool compute) {
   const uint64_t mask = g_aoc_mask.load(std::memory_order_relaxed);
-  if (mask == 0) return {};
+  const uint64_t gitex = g_gic_mask.load(std::memory_order_relaxed);
+  if (mask == 0 && gitex == 0) return {};
   device* const dev = cmd->get_device();
   auto* const state = cmd->get_private_data<state_tracking>();
   auto* const descriptors = dev->get_private_data<p3rdlss::Descriptors>();
@@ -1854,32 +1910,40 @@ std::string DevAoBindings(command_list* cmd, bool compute) {
   if (tables == nullptr || descriptors == nullptr) return {};
   const shader_stage stage = compute ? shader_stage::compute : shader_stage::pixel;
   std::string out;
-  for (uint32_t reg = 0; reg < 64; ++reg)
-    if (BoundResource(dev, *descriptors, *tables, RegisterKind::kShaderResource, reg, stage).handle == mask)
-      out += " ao=t" + std::to_string(reg);
-  for (uint32_t reg = 0; reg < 16; ++reg)
-    if (BoundResource(dev, *descriptors, *tables, RegisterKind::kUnorderedAccess, reg, stage).handle == mask)
-      out += " ao=u" + std::to_string(reg);
+  const auto mark = [&](RegisterKind kind, uint32_t regs, const char* letter) {
+    for (uint32_t reg = 0; reg < regs; ++reg) {
+      const uint64_t bound = BoundResource(dev, *descriptors, *tables, kind, reg, stage).handle;
+      if (bound == 0) continue;
+      if (bound == mask) out += std::string(" ao=") + letter + std::to_string(reg);
+      if (bound == gitex) out += std::string(" gi=") + letter + std::to_string(reg);
+    }
+  };
+  mark(RegisterKind::kShaderResource, 64, "t");
+  mark(RegisterKind::kUnorderedAccess, 16, "u");
   return out;
 }
 
-// At a full-screen draw of a game composite pipeline: the add-on's copy in its place, with its control word (the
-// shading models to skip in bits 0-15, the flag test in bits 16-31) written into the pass's $Globals.
+// At a full-screen draw of one of the game's AO composites (the AO-only one, or the GI one under ray traced GI): the
+// ray traced textures corrected for the characters first (AoFix), and for development the add-on's copy of the
+// AO-only one in its place, with its control word (the shading models to skip in bits 0-15, the flag test in bits
+// 16-31) written into the pass's $Globals.
 void AocDraw(command_list* cmd, uint32_t vertices, uint32_t instances) {
+  if (vertices != 3 || instances != 1) return;
   const uint32_t used = g_aoc_count.load(std::memory_order_relaxed);
-  if (used == 0 || vertices != 3 || instances != 1) return;
+  if (used == 0 && g_gic_count.load(std::memory_order_relaxed) == 0) return;
   auto* const data = cmd->get_private_data<CmdData>();
   if (data == nullptr) return;
   pipeline ours = {0};
   for (uint32_t s = 0; s < used; ++s)
     if (g_aoc[s].game.load(std::memory_order_relaxed) == data->current.handle) ours = {g_aoc[s].ours.load()};
-  if (ours == 0) return;
+  const bool gi = ours == 0 && InSlots(g_gic, g_gic_count, data->current);
+  if (ours == 0 && !gi) return;
   g_aoc_frame = g_frame.load();
-  // A texture to put back still, from an earlier composite: neither the character pass nor the TAA came after it.
+  // Textures to put back still, from an earlier composite: neither the character pass nor the TAA came after it.
   if (g_ao_restore.exchange(0) != 0 && ++g_ao_restore_missed <= 3) {
     char text[200];
     std::snprintf(text, sizeof(text),
-                  "Ray traced AO: an AO texture did not get its original back (no character pass or TAA after its "
+                  "Ray traced lighting: a texture did not get its original back (no character pass or TAA after its "
                   "composite; frame %llu, %llu so far).",
                   static_cast<unsigned long long>(g_frame.load()),
                   static_cast<unsigned long long>(g_ao_restore_missed.load()));
@@ -1893,42 +1957,70 @@ void AocDraw(command_list* cmd, uint32_t vertices, uint32_t instances) {
     auto* const descriptors = dev->get_private_data<p3rdlss::Descriptors>();
     const Tables* const tables = state != nullptr ? GraphicsTables(*state) : nullptr;
     if (tables != nullptr && descriptors != nullptr) {
-      const resource gbuffer =
-          BoundResource(dev, *descriptors, *tables, RegisterKind::kShaderResource, 0, shader_stage::pixel);
-      const resource mask = BoundResource(dev, *descriptors, *tables, RegisterKind::kShaderResource, 1, shader_stage::pixel);
+      const auto bound = [&](uint32_t reg) {
+        return BoundResource(dev, *descriptors, *tables, RegisterKind::kShaderResource, reg, shader_stage::pixel);
+      };
+      const resource gbuffer = bound(0);
+      const resource mask = bound(gi ? 2 : 1);  // the AO
+      const resource gitex = gi ? bound(3) : resource{0};
       g_aoc_mask = mask.handle;
+      if (gi) g_gic_mask = gitex.handle;
       const resource_desc md = mask != 0 ? dev->get_resource_desc(mask) : resource_desc();
-      // Logged when its size or format changes (the ray traced AO alternates between two textures every frame).
+      const resource_desc gd = gitex != 0 ? dev->get_resource_desc(gitex) : resource_desc();
+      // Logged when a size or format changes (the ray traced textures alternate every frame).
       const uint64_t key = (uint64_t{md.texture.width} << 40) | (uint64_t{md.texture.height} << 16) |
-                           static_cast<uint64_t>(md.texture.format);
+                           (static_cast<uint64_t>(md.texture.format) << 2) | (gi ? 1 : 0);
       if (mask != 0 && g_aoc_mask_logged.exchange(key) != key) {
-        char text[160];
-        std::snprintf(text, sizeof(text), "Ray traced AO: the AO composite reads a %ux%u texture of format %u.",
-                      md.texture.width, md.texture.height, static_cast<uint32_t>(md.texture.format));
+        char text[200];
+        std::snprintf(text, sizeof(text),
+                      gi ? "Ray traced lighting: the GI composite reads a %ux%u AO texture of format %u and a %ux%u "
+                           "GI texture of format %u."
+                         : "Ray traced AO: the AO composite reads a %ux%u texture of format %u.",
+                      md.texture.width, md.texture.height, static_cast<uint32_t>(md.texture.format), gd.texture.width,
+                      gd.texture.height, static_cast<uint32_t>(gd.texture.format));
         Log(reshade::log::level::info, text);
       }
-      if (g_config.dev_dumps && g_dev_frames_left.load() > 0) DevCompositeCopies(cmd, *data, gbuffer, mask);
-      // The ray traced AO only: SSAO's texture is R8.
+      if (g_config.dev_dumps && g_dev_frames_left.load() > 0) DevCompositeCopies(cmd, *data, gbuffer, mask, gitex);
+      // The ray traced AO only (SSAO's texture is R8), and under ray traced GI its GI.
       const bool ssao = format_to_typeless(md.texture.format) == format::r8_typeless;
-      if (g_aofix_on && gbuffer != 0 && mask != 0 && !ssao && AoBackup(cmd, mask)) {
-        fixed = AoFix(cmd, *data, gbuffer, mask, kAoFixControl, g_config.rt_ao_characters.load());
+      const float gi_share = g_gi_characters.load();
+      FixTarget targets[2];
+      PendingRestore restores[2];
+      uint32_t n = 0;
+      if (g_aofix_on && gbuffer != 0) {
+        if (mask != 0 && !ssao) {
+          if (const resource backup = AoBackup(cmd, mask, kRoleAo); backup != 0) {
+            targets[n] = {mask, g_config.rt_ao_characters.load(), 0};
+            restores[n++] = {mask, backup};
+          }
+        }
+        if (gitex != 0 && gi_share < 1.0f) {
+          if (const resource backup = AoBackup(cmd, gitex, kRoleGi); backup != 0) {
+            targets[n] = {gitex, gi_share, 1};
+            restores[n++] = {gitex, backup};
+          }
+        }
+      }
+      if (n != 0) {
+        fixed = AoFix(cmd, *data, gbuffer, targets, n, kAoFixControl);
         if (fixed) {
-          g_ao_restore = mask.handle;
+          AoAddPending(restores, n);
           ++g_ao_fixes;
         }
       }
     }
   }
   if (fixed != g_aofix_ran.exchange(fixed)) {
-    char text[160];
+    char text[200];
     std::snprintf(text, sizeof(text),
-                  fixed ? "Ray traced AO fix: runs before the composite (the characters keep %.2f of the occlusion)."
-                        : "Ray traced AO fix: not running.",
-                  g_config.rt_ao_characters.load());
+                  fixed ? "Ray traced lighting fix: runs before the %s composite (the characters keep %.2f of the "
+                          "occlusion and %.2f of the GI)."
+                        : "Ray traced lighting fix: not running.",
+                  gi ? "GI" : "AO", g_config.rt_ao_characters.load(), g_gi_characters.load());
     Log(reshade::log::level::info, text);
   }
   bool replaced = false;
-  if (g_aoc_on) {
+  if (ours != 0 && g_aoc_on) {
     if (WritePixelShaderCbv(cmd->get_device(), *data, 0, 0, &control, sizeof(control))) {
       cmd->bind_pipeline(pipeline_stage::all_graphics, ours);
       replaced = true;
@@ -2163,29 +2255,33 @@ void RestoreState(command_list* cmd_list, const CmdData& data, bool graphics_fir
 struct AoFixConstants {
   uint32_t control;
   float share;
-  uint32_t ao_size[2];
+  uint32_t size[2];
   float gbuffer_scale[2];
-  float padding[2];
+  uint32_t mode;  // 0 the ambient occlusion, 1 the global illumination
+  uint32_t padding;
 };
 static_assert(sizeof(AoFixConstants) == 8 * 4);
 
-// At the AO composite's draw, before it reads the ray traced AO texture `mask` (a pixel shader resource there, as
-// GBufferB `gbuffer` is), corrects that texture in place with rt_ao_fix.hlsl, then puts the game's state back
-// (RestoreState: heaps, root signatures, tables, the compute root constant buffers and the composite's pipeline; the
-// graphics root constant buffers again too). False when it did not run.
-bool AoFix(command_list* cmd, CmdData& data, resource gbuffer, resource mask, uint32_t control, float share) {
+// At a composite's draw, before it reads the ray traced textures (pixel shader resources there, as GBufferB `gbuffer`
+// is), corrects each target in place with rt_ao_fix.hlsl, then puts the game's state back once (RestoreState: heaps,
+// root signatures, tables, the compute root constant buffers and the composite's pipeline; the graphics root constant
+// buffers again too). False when it did not run; then no target changed.
+bool AoFix(command_list* cmd, CmdData& data, resource gbuffer, const FixTarget* targets, uint32_t count,
+           uint32_t control) {
   static std::atomic<bool> logged_why{false};
   const auto fail = [](const char* why) {
-    if (!logged_why.exchange(true)) Log(reshade::log::level::warning, std::string("Ray traced AO fix: ") + why + ".");
+    if (!logged_why.exchange(true)) Log(reshade::log::level::warning, std::string("Ray traced lighting fix: ") + why + ".");
     return false;
   };
   if (data.in_render_pass) return fail("the composite is inside a render pass, where no dispatch can run");
   device* const dev = cmd->get_device();
-  const resource_desc md = dev->get_resource_desc(mask), gd = dev->get_resource_desc(gbuffer);
-  if (md.type != resource_type::texture_2d || gd.type != resource_type::texture_2d)
-    return fail("unexpected textures");
-  if ((md.usage & resource_usage::unordered_access) == 0)
-    return fail("the AO texture takes no unordered access view");
+  const resource_desc gd = dev->get_resource_desc(gbuffer);
+  if (gd.type != resource_type::texture_2d) return fail("unexpected G-buffer texture");
+  for (uint32_t t = 0; t < count; ++t) {
+    const resource_desc md = dev->get_resource_desc(targets[t].texture);
+    if (md.type != resource_type::texture_2d) return fail("unexpected textures");
+    if ((md.usage & resource_usage::unordered_access) == 0) return fail("a texture takes no unordered access view");
+  }
   {
     std::lock_guard lock(g_aofix_mutex);
     if (g_aofix_failed) return false;
@@ -2208,24 +2304,34 @@ bool AoFix(command_list* cmd, CmdData& data, resource gbuffer, resource mask, ui
     }
   }
   const resource_view srv = GameView(dev, gbuffer, format_to_default_typed(gd.texture.format, 0));
-  const resource_view uav = GameUav(dev, mask, format_to_default_typed(md.texture.format, 0));
-  if (srv == 0 || uav == 0) return fail("could not make views of the G-buffer or the AO texture");
-  AoFixConstants c = {};
-  c.control = control;
-  c.share = share;
-  c.ao_size[0] = md.texture.width;
-  c.ao_size[1] = md.texture.height;
-  c.gbuffer_scale[0] = static_cast<float>(gd.texture.width) / static_cast<float>(md.texture.width);
-  c.gbuffer_scale[1] = static_cast<float>(gd.texture.height) / static_cast<float>(md.texture.height);
-  cmd->barrier(mask, resource_usage::shader_resource, resource_usage::unordered_access);
+  resource_view uavs[4] = {};
+  if (count > 4) return fail("too many textures");
+  for (uint32_t t = 0; t < count; ++t) {
+    const resource_desc md = dev->get_resource_desc(targets[t].texture);
+    uavs[t] = GameUav(dev, targets[t].texture, format_to_default_typed(md.texture.format, 0));
+    if (uavs[t] == 0) return fail("could not make a view of a texture");
+  }
+  if (srv == 0) return fail("could not make a view of the G-buffer");
   cmd->bind_pipeline(pipeline_stage::all_compute, g_aofix_pipeline);
-  cmd->push_constants(shader_stage::compute, g_aofix_layout, 0, 0, sizeof(c) / 4, &c);
   cmd->push_descriptors(shader_stage::compute, g_aofix_layout, 1,
                         descriptor_table_update{{}, 0, 0, 1, descriptor_type::texture_shader_resource_view, &srv});
-  cmd->push_descriptors(shader_stage::compute, g_aofix_layout, 2,
-                        descriptor_table_update{{}, 0, 0, 1, descriptor_type::texture_unordered_access_view, &uav});
-  cmd->dispatch((md.texture.width + 7) / 8, (md.texture.height + 7) / 8, 1);
-  cmd->barrier(mask, resource_usage::unordered_access, resource_usage::shader_resource);
+  for (uint32_t t = 0; t < count; ++t) {
+    const resource_desc md = dev->get_resource_desc(targets[t].texture);
+    AoFixConstants c = {};
+    c.control = control;
+    c.share = targets[t].share;
+    c.size[0] = md.texture.width;
+    c.size[1] = md.texture.height;
+    c.gbuffer_scale[0] = static_cast<float>(gd.texture.width) / static_cast<float>(md.texture.width);
+    c.gbuffer_scale[1] = static_cast<float>(gd.texture.height) / static_cast<float>(md.texture.height);
+    c.mode = targets[t].mode;
+    cmd->barrier(targets[t].texture, resource_usage::shader_resource, resource_usage::unordered_access);
+    cmd->push_constants(shader_stage::compute, g_aofix_layout, 0, 0, sizeof(c) / 4, &c);
+    cmd->push_descriptors(shader_stage::compute, g_aofix_layout, 2,
+                          descriptor_table_update{{}, 0, 0, 1, descriptor_type::texture_unordered_access_view, &uavs[t]});
+    cmd->dispatch((md.texture.width + 7) / 8, (md.texture.height + 7) / 8, 1);
+    cmd->barrier(targets[t].texture, resource_usage::unordered_access, resource_usage::shader_resource);
+  }
   RestoreState(cmd, data, true);
   if (data.gfx_cbv_layout != 0)
     for (uint32_t i = 0; i < data.gfx_cbvs.size(); ++i)
@@ -2390,7 +2496,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
                   "\"ssao_blue\": %d, \"ssao_step\": %d, \"ssao_zeroed\": %d, \"stbn_frame\": %llu, "
                   "\"rt\": [%d, %d, %d, %d, %d], \"rt_rays\": %u, \"rt_builds\": %u, "
                   "\"aoc\": %d, \"aoc_replaced\": %d, \"aoskip\": %u, \"aoflags\": %u, \"aofix\": %d, "
-                  "\"aofix_ran\": %d, \"aochars\": %.2f, \"ao_restored\": [%llu, %llu, %llu]}",
+                  "\"aofix_ran\": %d, \"aochars\": %.2f, \"gichars\": %.2f, \"ao_restored\": [%llu, %llu, %llu]}",
                   static_cast<unsigned long long>(frame), static_cast<unsigned long long>(dispatch), render_width,
                   render_height, in_width, in_height, width, height, jitter_x, jitter_y, c.pre_exposure,
                   samples != nullptr ? samples[1] : -1, in.reset ? 1 : 0, g_config.mode, g_config.preset,
@@ -2401,7 +2507,8 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
                   g_rt_modes[2].load(), g_rt_modes[3].load(), g_rt_modes[4].load(), g_rt_rays_last.load(),
                   g_rt_builds_last.load(), g_aoc_on.load() ? 1 : 0, g_aoc_replaced.load() ? 1 : 0, g_aoc_skip.load(),
                   g_aoc_flags.load(), g_aofix_on.load() ? 1 : 0, g_aofix_ran.load() ? 1 : 0,
-                  g_config.rt_ao_characters.load(), static_cast<unsigned long long>(g_ao_restored_after.load()),
+                  g_config.rt_ao_characters.load(), g_gi_characters.load(),
+                  static_cast<unsigned long long>(g_ao_restored_after.load()),
                   static_cast<unsigned long long>(g_ao_restored_at_taa.load()),
                   static_cast<unsigned long long>(g_ao_restore_missed.load()));
     DevDumpFrame(cmd_list, color, render_width, render_height, output, width, height, json);
@@ -2773,8 +2880,8 @@ void OnDestroyDevice(device* dev) {
       if (b.res != 0) dev->destroy_resource(b.res);
       b = AoBackupTexture();
     }
+    for (PendingRestore& r : g_ao_pending) r = PendingRestore();
     g_ao_restore = 0;
-    g_ao_restore_from = 0;
   }
   {
     std::lock_guard view_lock(g_view_mutex);
@@ -3156,11 +3263,11 @@ void OnOverlay(effect_runtime*) {
       ImGui::TextWrapped("r.AmbientOcclusionLevels not found: %s", g_ao_levels.detail.c_str());
     ImGui::Separator();
     ImGui::TextUnformatted("Development: the game's ray tracing (not saved)");
-    static const char* const kRtModes[] = {"The game's", "Off", "On"};
+    static const char* const kRtModes[] = {"The game's", "Off", "On", "On, final gather"};
     for (int i = 0; i < kRtCount; ++i) {
       int rt_index = g_rt_modes[i].load() + 1;
       ImGui::SetNextItemWidth(120.0f);
-      if (ImGui::Combo(kRtLabels[i], &rt_index, kRtModes, 3)) {
+      if (ImGui::Combo(kRtLabels[i], &rt_index, kRtModes, i == kRtGi ? 4 : 3)) {
         g_rt_modes[i] = rt_index - 1;
         Log(reshade::log::level::info, std::string("Development: ") + kRtLabels[i] + " " + kRtModes[rt_index] + ".");
       }
