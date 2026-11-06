@@ -307,7 +307,8 @@ def main():
         handle.seek(log_start)
         for line in handle.read().decode("utf-8", "replace").splitlines():
             if "[P3RDLSS]" in line and ("DLSS on" in line or "DLSS off" in line or "Created the DLSS" in line or
-                                        "ray tracing" in line.lower() or "RayTracing" in line or "traced frame" in line):
+                                        "ray tracing" in line.lower() or "RayTracing" in line or "traced frame" in line
+                                        or "AO composite" in line or "Ray traced AO" in line):
                 print("  log: " + line.strip()[-150:])
     if pm is not None and os.path.exists(os.path.join(args.out, "presentmon.csv")):
         print("%-14s %7s %8s %10s %10s" % ("state", "frames", "fps", "frame ms", "GPU busy"))

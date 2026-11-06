@@ -93,3 +93,6 @@ set_target_properties(Persona3ReloadHudFix PROPERTIES SUFFIX ".addon64")
 # The DLSS add-on's stand-in for the game's ray traced AO composite pixel shader (DXIL, like the game's).
 dxil_shader(kRtAoCompositePs rt_ao_composite.hlsl ps_6_0 main)
 target_sources(Persona3ReloadDLSS PRIVATE ${SHADER_DIR}/kRtAoCompositePs.h)
+# Development: the pass that corrects the ray traced AO texture in place before the composite (rt_ao_fix.hlsl).
+dxil_shader(kRtAoFixCs rt_ao_fix.hlsl cs_6_0 main)
+target_sources(Persona3ReloadDLSS PRIVATE ${SHADER_DIR}/kRtAoFixCs.h)
