@@ -60,6 +60,18 @@ void* g_hook = nullptr;
 AddToStateObjectFn g_original_add = nullptr;
 void** g_slot_add = nullptr;
 void* g_hook_add = nullptr;
+
+// The game's shader-visible view heaps, each grown by kReserved descriptors at its end that the game never uses: the
+// material hit shaders' local descriptor tables index the game's heap, so our rays run with it bound and our own
+// descriptors live in that block.
+constexpr UINT kReserved = 1024;
+constexpr UINT kMinGameHeap = 4096;  // smaller shader-visible heaps are left alone
+using CreateDescriptorHeapFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID,
+                                                           void**);
+CreateDescriptorHeapFn g_original_heap = nullptr;
+void** g_slot_heap = nullptr;
+void* g_hook_heap = nullptr;
+std::vector<GrownHeap> g_heaps;
 std::function<void(const std::string&)> g_write;
 uint64_t g_serial = 0;
 thread_local bool g_ours = false;  // our own CreateStateObject calls are not recorded
@@ -284,6 +296,31 @@ HRESULT STDMETHODCALLTYPE HookAddToStateObject(ID3D12Device7* self, const D3D12_
     g_infos[*out] = std::move(info);
   }
   if (write && !text.empty()) write(text);
+  return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HookCreateDescriptorHeap(ID3D12Device* self, const D3D12_DESCRIPTOR_HEAP_DESC* desc,
+                                                   REFIID riid, void** out) {
+  if (g_ours || desc == nullptr || out == nullptr || desc->Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+      (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) == 0 || desc->NumDescriptors < kMinGameHeap)
+    return g_original_heap(self, desc, riid, out);
+  D3D12_DESCRIPTOR_HEAP_DESC grown = *desc;
+  grown.NumDescriptors += kReserved;
+  HRESULT hr = g_original_heap(self, &grown, riid, out);
+  const bool reserved = SUCCEEDED(hr) && *out != nullptr;
+  if (!reserved) hr = g_original_heap(self, desc, riid, out);  // e.g. past the device's limit: as the game asked
+  std::string text;
+  std::function<void(const std::string&)> write;
+  {
+    std::lock_guard lock(g_mutex);
+    if (reserved) g_heaps.push_back({*out, desc->NumDescriptors, kReserved});
+    write = g_write;
+  }
+  char line[160];
+  std::snprintf(line, sizeof(line), "descriptor heap %p: %u descriptors for the game%s\n",
+                out != nullptr ? *out : nullptr, desc->NumDescriptors,
+                reserved ? ", 1024 more at its end for the add-on" : "; could not grow it");
+  if (write) write(line);
   return hr;
 }
 
@@ -512,6 +549,17 @@ bool Install(void* native_device, std::function<void(const std::string&)> write)
   if (!Patch(slot, g_hook, &original)) return false;
   g_original = reinterpret_cast<CreateStateObjectFn>(original);
   g_slot = slot;
+  // CreateDescriptorHeap (ID3D12Device): the game's shader-visible view heaps grown by a block for the add-on.
+  {
+    void** const vtable0 = *reinterpret_cast<void***>(device);
+    void** const slot_heap = vtable0 + offsetof(ID3D12DeviceVtbl, CreateDescriptorHeap) / sizeof(void*);
+    g_hook_heap = reinterpret_cast<void*>(&HookCreateDescriptorHeap);
+    void* original_heap = nullptr;
+    if (Patch(slot_heap, g_hook_heap, &original_heap)) {
+      g_original_heap = reinterpret_cast<CreateDescriptorHeapFn>(original_heap);
+      g_slot_heap = slot_heap;
+    }
+  }
   // AddToStateObject (ID3D12Device7), with which the game grows its pipelines.
   ID3D12Device7* device7 = nullptr;
   if (SUCCEEDED(device->lpVtbl->QueryInterface(device, IID_ID3D12Device7, reinterpret_cast<void**>(&device7)))) {
@@ -531,10 +579,17 @@ bool Install(void* native_device, std::function<void(const std::string&)> write)
 void Uninstall() {
   Unpatch(g_slot, g_hook, reinterpret_cast<void*>(g_original));
   Unpatch(g_slot_add, g_hook_add, reinterpret_cast<void*>(g_original_add));
+  Unpatch(g_slot_heap, g_hook_heap, reinterpret_cast<void*>(g_original_heap));
   std::lock_guard lock(g_mutex);
   g_slot = nullptr;
   g_slot_add = nullptr;
+  g_slot_heap = nullptr;
   g_write = nullptr;
+}
+
+std::vector<GrownHeap> GrownHeaps() {
+  std::lock_guard lock(g_mutex);
+  return g_heaps;
 }
 
 void* BuildPipeline(void* native_device, void* game_pipeline, const void* library, size_t library_size,

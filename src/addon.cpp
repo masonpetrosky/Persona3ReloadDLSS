@@ -2927,7 +2927,10 @@ bool RunPrimaryRays(command_list* cmd, resource depth, format depth_format, uint
 // Path tracing, stage 1: pt_debug.hlsl into g_ptd_out for this frame, through the game's main material hit group table
 // (in the TAA's command list, before DLSS; the game's compute state is the caller's to put back). False, with the
 // reason, when this frame had no acceleration structure or material dispatch, or our pipeline cannot be built.
-bool RunDebugRays(command_list* cmd, const TaaConstants& c, uint32_t in_width, uint32_t in_height,
+ID3D12DescriptorHeap* HeapOf(device* dev, descriptor_table table);                // below
+void RestoreState(command_list* cmd_list, const CmdData& data, bool graphics_first);  // below
+
+bool RunDebugRays(command_list* cmd, CmdData& data, const TaaConstants& c, uint32_t in_width, uint32_t in_height,
                   uint32_t render_width, uint32_t render_height, std::string* why) {
   device* const dev = cmd->get_device();
   const uint64_t frame = g_frame.load();
@@ -3012,22 +3015,63 @@ bool RunDebugRays(command_list* cmd, const TaaConstants& c, uint32_t in_width, u
   std::memcpy(mapped, &k, sizeof(k));
   dev->unmap_buffer_region(g_ptd_cb);
 
+  // The material hit shaders' local descriptor tables index the game's view heap (and their samplers its sampler
+  // heap), so the rays run with the game's heaps bound: our own descriptors go in the block rt_capture reserved at the
+  // end of the game's view heap. The game's state first, which binds its heaps.
+  RestoreState(cmd, data, false);
+  const auto* const state = cmd->get_private_data<state_tracking>();
+  const Tables* const compute = state != nullptr ? ComputeTables(*state) : nullptr;
+  ID3D12DescriptorHeap* view_heap = nullptr;
+  if (compute != nullptr)
+    for (const descriptor_table table : compute->second)
+      if (ID3D12DescriptorHeap* const h = table != 0 ? HeapOf(dev, table) : nullptr;
+          h != nullptr && h->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        view_heap = h;
+        break;
+      }
+  uint32_t first_ours = 0;
+  for (const p3rdlss::rtcapture::GrownHeap& g : p3rdlss::rtcapture::GrownHeaps())
+    if (g.heap == view_heap && g.reserved >= 32) first_ours = g.game_count;
+  if (view_heap == nullptr || first_ours == 0) {
+    *why = view_heap == nullptr ? "the game's view heap is not bound" : "no block of ours in the game's view heap";
+    return false;
+  }
+  auto* const native_device = reinterpret_cast<ID3D12Device*>(dev->get_native());
+  const UINT increment = native_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  D3D12_CPU_DESCRIPTOR_HANDLE cpu = view_heap->GetCPUDescriptorHandleForHeapStart();
+  D3D12_GPU_DESCRIPTOR_HANDLE gpu = view_heap->GetGPUDescriptorHandleForHeapStart();
+  cpu.ptr += SIZE_T{first_ours} * increment;
+  gpu.ptr += UINT64{first_ours} * increment;
+  // Slot 0: the scene (t0); slots 16 and 17: our outputs (u0, u1).
+  D3D12_SHADER_RESOURCE_VIEW_DESC scene = {};
+  scene.Format = DXGI_FORMAT_UNKNOWN;
+  scene.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+  scene.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  scene.RaytracingAccelerationStructure.Location = tlas;
+  native_device->CreateShaderResourceView(nullptr, &scene, cpu);
+  static const DXGI_FORMAT kOutFormats[2] = {DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+  for (int i = 0; i < 2; ++i) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC out = {};
+    out.Format = kOutFormats[i];
+    out.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    D3D12_CPU_DESCRIPTOR_HANDLE at = cpu;
+    at.ptr += SIZE_T{16u + i} * increment;
+    native_device->CreateUnorderedAccessView(reinterpret_cast<ID3D12Resource*>(g_ptd_out[i].handle), nullptr, &out, at);
+  }
+
   const resource_usage readable[2] = {resource_usage::shader_resource, resource_usage::shader_resource};
   const resource_usage writable[2] = {resource_usage::unordered_access, resource_usage::unordered_access};
   cmd->barrier(2, g_ptd_out, readable, writable);
-  const pipeline_layout game_layout = {reinterpret_cast<uint64_t>(g_ptd_global_rs)};
-  cmd->bind_pipeline(pipeline_stage::all_ray_tracing, pipeline{reinterpret_cast<uint64_t>(g_ptd_pipeline)});
-  // The game's global root signature: [0] SRV table (t0: the scene; two entries, as ReShade turns a single one into
-  // a root descriptor), [2] UAV table (u0, u1), [3] root constant buffer b0.
-  const resource_view scene[2] = {{tlas}, {tlas}};
-  cmd->push_descriptors(shader_stage::all_ray_tracing, game_layout, 0,
-                        descriptor_table_update{{}, 0, 0, 2, descriptor_type::acceleration_structure, scene});
-  cmd->push_descriptors(shader_stage::all_ray_tracing, game_layout, 2,
-                        descriptor_table_update{{}, 0, 0, 2, descriptor_type::texture_unordered_access_view, g_ptd_uav});
-  const buffer_range constants = {g_ptd_cb, 0, 256};
-  cmd->push_descriptors(shader_stage::all_ray_tracing, game_layout, 3,
-                        descriptor_table_update{{}, 0, 0, 1, descriptor_type::constant_buffer, &constants});
-  // Dispatched natively: the game's hit group table is a bare GPU address.
+  // All natively, the game's heaps staying bound: our pipeline, the game's global root signature with [0] our SRV
+  // table, [2] our UAV table, [3] our constants (b0); the game's hit group table at its bare GPU address.
+  auto* const native = reinterpret_cast<ID3D12GraphicsCommandList4*>(cmd->get_native());
+  native->SetPipelineState1(static_cast<ID3D12StateObject*>(g_ptd_pipeline));
+  native->SetComputeRootSignature(static_cast<ID3D12RootSignature*>(g_ptd_global_rs));
+  native->SetComputeRootDescriptorTable(0, gpu);
+  D3D12_GPU_DESCRIPTOR_HANDLE uav_table = gpu;
+  uav_table.ptr += UINT64{16} * increment;
+  native->SetComputeRootDescriptorTable(2, uav_table);
+  native->SetComputeRootConstantBufferView(3, reinterpret_cast<ID3D12Resource*>(g_ptd_cb.handle)->GetGPUVirtualAddress());
   const uint64_t records = reinterpret_cast<ID3D12Resource*>(g_ptd_sbt.handle)->GetGPUVirtualAddress();
   D3D12_DISPATCH_RAYS_DESC desc = {};
   desc.RayGenerationShaderRecord = {records, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
@@ -3036,7 +3080,7 @@ bool RunDebugRays(command_list* cmd, const TaaConstants& c, uint32_t in_width, u
   desc.Width = render_width;
   desc.Height = render_height;
   desc.Depth = 1;
-  reinterpret_cast<ID3D12GraphicsCommandList4*>(cmd->get_native())->DispatchRays(&desc);
+  native->DispatchRays(&desc);
   cmd->barrier(2, g_ptd_out, writable, readable);
   char text[256];
   std::snprintf(text, sizeof(text),
@@ -3396,7 +3440,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
   // Stage 1 (development): on request, rays through the game's own material hit groups, dumped beside the G-buffer.
   if (g_config.dev_dumps && g_ptd_requests.load() > 0) {
     std::string pt_why;
-    if (RunDebugRays(cmd_list, c, in_width, in_height, render_width, render_height, &pt_why)) {
+    if (RunDebugRays(cmd_list, data, c, in_width, in_height, render_width, render_height, &pt_why)) {
       const uint64_t dump_frame = g_frame.load();
       DevTextureCopy(cmd_list, g_ptd_out[0], resource_usage::shader_resource, dump_frame, "ptbase");
       DevTextureCopy(cmd_list, g_ptd_out[1], resource_usage::shader_resource, dump_frame, "ptnormal");

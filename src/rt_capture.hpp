@@ -8,8 +8,20 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace p3rdlss::rtcapture {
+
+// A shader-visible CBV/SRV/UAV heap of the game's (an ID3D12DescriptorHeap, the native one under ReShade's), created
+// with `reserved` more descriptors than the game asked for: descriptors game_count to game_count + reserved - 1 are the
+// add-on's (the material hit shaders index the game's heap, so our rays run with it bound).
+struct GrownHeap {
+  void* heap;
+  uint32_t game_count;
+  uint32_t reserved;
+};
+// The game's grown heaps so far (Install also hooks CreateDescriptorHeap).
+std::vector<GrownHeap> GrownHeaps();
 
 // Hooks CreateStateObject in the vtable of `native_device` (an ID3D12Device, the original under ReShade's), so every
 // state object created from then on is recorded. `write` receives a text description of each (may be empty).
