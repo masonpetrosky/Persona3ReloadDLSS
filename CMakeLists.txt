@@ -110,3 +110,11 @@ add_custom_command(
   DEPENDS src/pt_test.hlsl
   VERBATIM)
 target_sources(Persona3ReloadDLSS PRIVATE ${SHADER_DIR}/kPtTestLib.h)
+# Stage 1: the debug ray generation and miss shaders that trace through the game's material hit groups.
+add_custom_command(
+  OUTPUT ${SHADER_DIR}/kPtDebugLib.h
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
+  COMMAND ${DXC} -nologo -T lib_6_3 -O3 -Vn kPtDebugLib -Fh ${SHADER_DIR}/kPtDebugLib.h ${CMAKE_SOURCE_DIR}/src/pt_debug.hlsl
+  DEPENDS src/pt_debug.hlsl
+  VERBATIM)
+target_sources(Persona3ReloadDLSS PRIVATE ${SHADER_DIR}/kPtDebugLib.h)

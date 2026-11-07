@@ -47,6 +47,7 @@
 #include "kRrGuidesCs.h"
 #include "kPtPrimaryCs.h"
 #include "kPtTestLib.h"
+#include "kPtDebugLib.h"
 
 extern "C" __declspec(dllexport) const char* NAME = "Persona 3 Reload DLSS";
 extern "C" __declspec(dllexport) const char* DESCRIPTION =
@@ -457,6 +458,30 @@ struct PtConstants {
   uint32_t pad1[2];
 };
 static_assert(sizeof(PtConstants) == 40 * 4);
+
+// Path tracing, stage 1 (development): the frame's main material dispatch (the largest hit group table, recorded in
+// OnDispatchRays), our own pipeline built from the game's (rt_capture::BuildPipeline, pt_debug.hlsl) and the debug
+// pass that traces through the game's hit groups (dev\ptdebug.txt), dumped as <frame>_ptbase/_ptnormal beside the
+// G-buffer (_gbufferc, _gbuffera).
+std::atomic<uint64_t> g_main_rt_pipeline{0}, g_main_hit_va{0}, g_main_hit_size{0}, g_main_hit_stride{0},
+    g_main_rt_frame{0};
+void* g_ptd_pipeline = nullptr;   // ours (an ID3D12StateObject)
+uint64_t g_ptd_from = 0;          // the game's pipeline it was built from
+void* g_ptd_global_rs = nullptr;  // the game's global root signature
+std::vector<void*> g_ptd_old;     // earlier ones, released with the device (the GPU may still use them)
+resource g_ptd_sbt = {0};         // our ray generation and miss records
+resource g_ptd_cb = {0};          // PtDebugConstants
+resource g_ptd_out[2] = {};
+resource_view g_ptd_uav[2] = {};
+std::atomic<int> g_ptd_requests{0};
+struct PtDebugConstants {
+  float clip_to_translated_world[16];
+  float camera_world[3];
+  uint32_t pad0;
+  uint32_t size[2];
+  uint32_t pad1[2];
+};
+static_assert(sizeof(PtDebugConstants) == 24 * 4);
 
 // Development: the game's buffers by GPU virtual address (D3D12 hands shader tables and instance descriptions over as
 // addresses), to find what an address points into.
@@ -1012,6 +1037,17 @@ bool OnDispatchRays(command_list* cmd, resource raygen, uint64_t raygen_offset, 
     Log(reshade::log::level::info, text);
   }
   if (g_config.dev_dumps) {
+    // Path tracing, stage 1: the frame's main material dispatch, the one with the largest hit group table (its
+    // address: the game passes bare GPU addresses, which ReShade hands over as offsets without a resource).
+    const uint64_t frame = g_frame.load();
+    if (g_main_rt_frame.load() != frame || hit_size > g_main_hit_size.load()) {
+      const auto* const cmd_data = cmd->get_private_data<CmdData>();
+      g_main_rt_pipeline = cmd_data != nullptr ? cmd_data->current.handle : 0;
+      g_main_hit_va = (hit != 0 ? reinterpret_cast<ID3D12Resource*>(hit.handle)->GetGPUVirtualAddress() : 0) + hit_offset;
+      g_main_hit_size = hit_size;
+      g_main_hit_stride = hit_stride;
+      g_main_rt_frame = frame;
+    }
     std::string tables;
     if (g_trace_frame.load(std::memory_order_relaxed) == g_frame.load(std::memory_order_relaxed)) {
       static std::atomic<uint32_t> dumps{0};
@@ -1239,6 +1275,11 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
       fs::remove(g_dev_dir / L"ptprimary.txt", error);
       g_pt_requests = 60;
       Log(reshade::log::level::info, "Development: primary rays requested (dev\\ptprimary.txt).");
+    }
+    if (fs::exists(g_dev_dir / L"ptdebug.txt", error)) {  // stage 1: rays through the game's material hit groups
+      fs::remove(g_dev_dir / L"ptdebug.txt", error);
+      g_ptd_requests = 60;
+      Log(reshade::log::level::info, "Development: debug rays requested (dev\\ptdebug.txt).");
     }
   }
   if (frame % 30 == 15) {
@@ -2883,6 +2924,131 @@ bool RunPrimaryRays(command_list* cmd, resource depth, format depth_format, uint
   return true;
 }
 
+// Path tracing, stage 1: pt_debug.hlsl into g_ptd_out for this frame, through the game's main material hit group table
+// (in the TAA's command list, before DLSS; the game's compute state is the caller's to put back). False, with the
+// reason, when this frame had no acceleration structure or material dispatch, or our pipeline cannot be built.
+bool RunDebugRays(command_list* cmd, const TaaConstants& c, uint32_t in_width, uint32_t in_height,
+                  uint32_t render_width, uint32_t render_height, std::string* why) {
+  device* const dev = cmd->get_device();
+  const uint64_t frame = g_frame.load();
+  const uint64_t tlas = g_tlas_va.load();
+  if (tlas == 0 || g_tlas_frame.load() != frame) {
+    *why = "no top-level acceleration structure built this frame";
+    return false;
+  }
+  const uint64_t game = g_main_rt_pipeline.load();
+  if (g_main_rt_frame.load() != frame || game == 0 || g_main_hit_va.load() == 0) {
+    *why = "no material dispatch this frame";
+    return false;
+  }
+  if (g_ptd_from != game) {  // ours, from the game's pipeline of this frame (it grows as materials stream in)
+    if (g_ptd_pipeline != nullptr) g_ptd_old.push_back(g_ptd_pipeline);
+    std::string report;
+    g_ptd_pipeline = p3rdlss::rtcapture::BuildPipeline(reinterpret_cast<void*>(dev->get_native()),
+                                                       reinterpret_cast<void*>(game), kPtDebugLib,
+                                                       sizeof(kPtDebugLib), &g_ptd_global_rs, &report);
+    g_ptd_from = game;
+    char text[160];
+    std::snprintf(text, sizeof(text), "Development: our pipeline from the game's %llx: ",
+                  static_cast<unsigned long long>(game));
+    Log(g_ptd_pipeline != nullptr ? reshade::log::level::info : reshade::log::level::warning,
+        text + report + ".");
+  }
+  if (g_ptd_pipeline == nullptr || g_ptd_global_rs == nullptr) {
+    *why = "our pipeline could not be built";
+    return false;
+  }
+  for (resource* buffer : {&g_ptd_sbt, &g_ptd_cb})
+    if (*buffer == 0 &&
+        !dev->create_resource(resource_desc(256, memory_heap::upload,
+                                            resource_usage::constant_buffer | resource_usage::shader_resource),
+                              nullptr, resource_usage::cpu_access, buffer)) {
+      *buffer = {0};
+      *why = "its buffers could not be created";
+      return false;
+    }
+  if (g_ptd_out[0] != 0) {
+    const resource_desc d = dev->get_resource_desc(g_ptd_out[0]);
+    if (d.texture.width != in_width || d.texture.height != in_height)
+      for (int i = 0; i < 2; ++i) Retire(&g_ptd_out[i], &g_ptd_uav[i]);
+  }
+  if ((g_ptd_out[0] == 0 && !CreateTexture(dev, in_width, in_height, format::r32g32b32a32_float,
+                                           "Persona3ReloadDLSS traced base color", &g_ptd_out[0], &g_ptd_uav[0])) ||
+      (g_ptd_out[1] == 0 && !CreateTexture(dev, in_width, in_height, format::r16g16b16a16_float,
+                                           "Persona3ReloadDLSS traced normal", &g_ptd_out[1], &g_ptd_uav[1]))) {
+    *why = "its textures could not be created";
+    return false;
+  }
+
+  // Our records: ray generation at 0, miss at 64 (shader tables start 64-byte aligned, records 32).
+  uint8_t ids[2][D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES] = {};
+  if (!p3rdlss::rtcapture::ShaderIdentifier(g_ptd_pipeline, L"PtDebugRayGen", ids[0]) ||
+      !p3rdlss::rtcapture::ShaderIdentifier(g_ptd_pipeline, L"PtDebugMiss", ids[1])) {
+    *why = "our shaders have no identifiers";
+    return false;
+  }
+  PtDebugConstants k = {};
+  if (!Invert4x4(c.translated_world_to_clip, k.clip_to_translated_world)) {
+    *why = "TranslatedWorldToClip is singular";
+    return false;
+  }
+  double rows_error = 0, residual = 0;
+  SolveCamera(c, k.camera_world, &rows_error, &residual);
+  k.size[0] = render_width;
+  k.size[1] = render_height;
+  void* mapped = nullptr;
+  if (!dev->map_buffer_region(g_ptd_sbt, 0, 256, map_access::write_only, &mapped) || mapped == nullptr) {
+    *why = "its records could not be written";
+    return false;
+  }
+  std::memset(mapped, 0, 256);
+  std::memcpy(mapped, ids[0], sizeof(ids[0]));
+  std::memcpy(static_cast<uint8_t*>(mapped) + 64, ids[1], sizeof(ids[1]));
+  dev->unmap_buffer_region(g_ptd_sbt);
+  if (!dev->map_buffer_region(g_ptd_cb, 0, 256, map_access::write_only, &mapped) || mapped == nullptr) {
+    *why = "its constants could not be written";
+    return false;
+  }
+  std::memcpy(mapped, &k, sizeof(k));
+  dev->unmap_buffer_region(g_ptd_cb);
+
+  const resource_usage readable[2] = {resource_usage::shader_resource, resource_usage::shader_resource};
+  const resource_usage writable[2] = {resource_usage::unordered_access, resource_usage::unordered_access};
+  cmd->barrier(2, g_ptd_out, readable, writable);
+  const pipeline_layout game_layout = {reinterpret_cast<uint64_t>(g_ptd_global_rs)};
+  cmd->bind_pipeline(pipeline_stage::all_ray_tracing, pipeline{reinterpret_cast<uint64_t>(g_ptd_pipeline)});
+  // The game's global root signature: [0] SRV table (t0: the scene; two entries, as ReShade turns a single one into
+  // a root descriptor), [2] UAV table (u0, u1), [3] root constant buffer b0.
+  const resource_view scene[2] = {{tlas}, {tlas}};
+  cmd->push_descriptors(shader_stage::all_ray_tracing, game_layout, 0,
+                        descriptor_table_update{{}, 0, 0, 2, descriptor_type::acceleration_structure, scene});
+  cmd->push_descriptors(shader_stage::all_ray_tracing, game_layout, 2,
+                        descriptor_table_update{{}, 0, 0, 2, descriptor_type::texture_unordered_access_view, g_ptd_uav});
+  const buffer_range constants = {g_ptd_cb, 0, 256};
+  cmd->push_descriptors(shader_stage::all_ray_tracing, game_layout, 3,
+                        descriptor_table_update{{}, 0, 0, 1, descriptor_type::constant_buffer, &constants});
+  // Dispatched natively: the game's hit group table is a bare GPU address.
+  const uint64_t records = reinterpret_cast<ID3D12Resource*>(g_ptd_sbt.handle)->GetGPUVirtualAddress();
+  D3D12_DISPATCH_RAYS_DESC desc = {};
+  desc.RayGenerationShaderRecord = {records, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
+  desc.MissShaderTable = {records + 64, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
+  desc.HitGroupTable = {g_main_hit_va.load(), g_main_hit_size.load(), g_main_hit_stride.load()};
+  desc.Width = render_width;
+  desc.Height = render_height;
+  desc.Depth = 1;
+  reinterpret_cast<ID3D12GraphicsCommandList4*>(cmd->get_native())->DispatchRays(&desc);
+  cmd->barrier(2, g_ptd_out, writable, readable);
+  char text[256];
+  std::snprintf(text, sizeof(text),
+                "Development: debug rays, frame %llu: through the game's hit groups (table %llx, %llu bytes, stride "
+                "%llu), top level %llx.",
+                static_cast<unsigned long long>(frame), static_cast<unsigned long long>(g_main_hit_va.load()),
+                static_cast<unsigned long long>(g_main_hit_size.load()),
+                static_cast<unsigned long long>(g_main_hit_stride.load()), static_cast<unsigned long long>(tlas));
+  Log(reshade::log::level::info, text);
+  return true;
+}
+
 void OnDestroyResource(device* dev, resource res) {
   ForgetNoiseTexture(res);
   if (g_config.dev_dumps && dev->get_api() == device_api::d3d12 && res != 0 &&
@@ -3224,6 +3390,24 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
       g_pt_requests = 0;
     } else if (--g_pt_requests == 0) {
       Log(reshade::log::level::warning, "Development: primary rays not run: " + pt_why + ".");
+    }
+    RestoreState(cmd_list, data);
+  }
+  // Stage 1 (development): on request, rays through the game's own material hit groups, dumped beside the G-buffer.
+  if (g_config.dev_dumps && g_ptd_requests.load() > 0) {
+    std::string pt_why;
+    if (RunDebugRays(cmd_list, c, in_width, in_height, render_width, render_height, &pt_why)) {
+      const uint64_t dump_frame = g_frame.load();
+      DevTextureCopy(cmd_list, g_ptd_out[0], resource_usage::shader_resource, dump_frame, "ptbase");
+      DevTextureCopy(cmd_list, g_ptd_out[1], resource_usage::shader_resource, dump_frame, "ptnormal");
+      static const char* const kGBufferNames[3] = {"gbuffera", "gbufferb", "gbufferc"};
+      for (int i = 0; i < 3; ++i)
+        if (const resource g = {g_gbuffer[i].handle.load()}; g != 0)
+          DevTextureCopy(cmd_list, g, static_cast<resource_usage>(g_gbuffer[i].state.load()), dump_frame,
+                         kGBufferNames[i]);
+      g_ptd_requests = 0;
+    } else if (--g_ptd_requests == 0) {
+      Log(reshade::log::level::warning, "Development: debug rays not run: " + pt_why + ".");
     }
     RestoreState(cmd_list, data);
   }
@@ -3709,6 +3893,17 @@ void OnDestroyDevice(device* dev) {
   if (g_pt_layout != 0) dev->destroy_pipeline_layout(g_pt_layout);
   g_pt_pipeline = {0};
   g_pt_layout = {0};
+  for (int i = 0; i < 2; ++i) Retire(&g_ptd_out[i], &g_ptd_uav[i]);
+  for (resource* buffer : {&g_ptd_sbt, &g_ptd_cb})
+    if (*buffer != 0) {
+      dev->destroy_resource(*buffer);
+      *buffer = {0};
+    }
+  for (void* old : g_ptd_old) p3rdlss::rtcapture::Release(old);
+  g_ptd_old.clear();
+  p3rdlss::rtcapture::Release(g_ptd_pipeline);
+  g_ptd_pipeline = nullptr;
+  g_ptd_from = 0;
   for (const Retired& r : g_retired) {
     if (r.view != 0) dev->destroy_resource_view(r.view);
     if (r.res != 0) dev->destroy_resource(r.res);

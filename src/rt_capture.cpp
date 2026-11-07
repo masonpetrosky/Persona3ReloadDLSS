@@ -44,16 +44,22 @@ struct Info {
   std::vector<Sub> subs;
   uint64_t serial = 0;
   bool complete = true;  // every sub-object type was understood
+  void* parent = nullptr;  // AddToStateObject: the state object this one was grown from (its subs are the addition)
 };
 
 using CreateStateObjectFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device5*, const D3D12_STATE_OBJECT_DESC*, REFIID,
                                                         void**);
+using AddToStateObjectFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device7*, const D3D12_STATE_OBJECT_DESC*,
+                                                       ID3D12StateObject*, REFIID, void**);
 
 std::mutex g_mutex;
 std::unordered_map<void*, Info> g_infos;  // by ID3D12StateObject*
 CreateStateObjectFn g_original = nullptr;
 void** g_slot = nullptr;
 void* g_hook = nullptr;
+AddToStateObjectFn g_original_add = nullptr;
+void** g_slot_add = nullptr;
+void* g_hook_add = nullptr;
 std::function<void(const std::string&)> g_write;
 uint64_t g_serial = 0;
 thread_local bool g_ours = false;  // our own CreateStateObject calls are not recorded
@@ -174,11 +180,16 @@ Info Record(const D3D12_STATE_OBJECT_DESC& desc) {
 std::string Describe(const void* object, const Info& info) {
   std::string text;
   char line[512];
-  std::snprintf(line, sizeof(line), "state object %p #%llu %s%s\n", object,
+  std::snprintf(line, sizeof(line), "state object %p #%llu %s%s", object,
                 static_cast<unsigned long long>(info.serial),
                 info.type == D3D12_STATE_OBJECT_TYPE_COLLECTION ? "collection" : "ray tracing pipeline",
                 info.complete ? "" : " (incomplete record)");
   text += line;
+  if (info.parent != nullptr) {
+    std::snprintf(line, sizeof(line), " grown from %p", info.parent);
+    text += line;
+  }
+  text += "\n";
   for (size_t i = 0; i < info.subs.size(); ++i) {
     const Sub& s = info.subs[i];
     std::snprintf(line, sizeof(line), "  [%zu] %s", i, TypeName(s.type));
@@ -253,6 +264,88 @@ HRESULT STDMETHODCALLTYPE HookCreateStateObject(ID3D12Device5* self, const D3D12
   }
   if (write && !text.empty()) write(text);
   return hr;
+}
+
+// The game grows its pipelines with additions (state object flag 0x4): recorded as their own sub-objects plus the
+// state object they were grown from.
+HRESULT STDMETHODCALLTYPE HookAddToStateObject(ID3D12Device7* self, const D3D12_STATE_OBJECT_DESC* addition,
+                                               ID3D12StateObject* parent, REFIID riid, void** out) {
+  const HRESULT hr = g_original_add(self, addition, parent, riid, out);
+  if (g_ours || FAILED(hr) || addition == nullptr || out == nullptr || *out == nullptr) return hr;
+  Info info = Record(*addition);
+  info.parent = parent;
+  std::string text;
+  std::function<void(const std::string&)> write;
+  {
+    std::lock_guard lock(g_mutex);
+    info.serial = ++g_serial;
+    write = g_write;
+    if (write) text = Describe(*out, info);
+    g_infos[*out] = std::move(info);
+  }
+  if (write && !text.empty()) write(text);
+  return hr;
+}
+
+bool Patch(void** slot, void* hook, void** original) {
+  DWORD old = 0;
+  if (!VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) return false;
+  *original = *slot;
+  *slot = hook;
+  VirtualProtect(slot, sizeof(void*), old, &old);
+  FlushInstructionCache(GetCurrentProcess(), slot, sizeof(void*));
+  return true;
+}
+
+void Unpatch(void** slot, void* hook, void* original) {
+  DWORD old = 0;
+  if (slot == nullptr || !VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) return;
+  if (*slot == hook) *slot = original;
+  VirtualProtect(slot, sizeof(void*), old, &old);
+}
+
+// A pipeline's full recipe: the state object it was first created as, with every addition it was grown with (their
+// collections, libraries, hit groups, local root signatures and associations; their repeated configs left out). Under
+// g_mutex. False when a link of the chain was not recorded.
+bool Merged(void* pipeline, Info* out, std::string* why) {
+  std::vector<const Info*> chain;
+  for (void* p = pipeline; p != nullptr;) {
+    const auto it = g_infos.find(p);
+    if (it == g_infos.end()) {
+      char text[96];
+      std::snprintf(text, sizeof(text), "state object %p was not recorded", p);
+      *why = text;
+      return false;
+    }
+    chain.push_back(&it->second);
+    p = it->second.parent;
+  }
+  *out = *chain.back();  // the one created with CreateStateObject
+  out->parent = nullptr;
+  for (size_t c = chain.size() - 1; c-- > 0;) {
+    const Info& addition = *chain[c];
+    if (!addition.complete) out->complete = false;
+    std::vector<int> index(addition.subs.size(), -1);  // where each kept sub-object of the addition went
+    for (size_t i = 0; i < addition.subs.size(); ++i) {
+      const D3D12_STATE_SUBOBJECT_TYPE t = addition.subs[i].type;
+      if (t == D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION || t == D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY ||
+          t == D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP || t == D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE ||
+          t == D3D12_STATE_SUBOBJECT_TYPE_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION) {
+        index[i] = static_cast<int>(out->subs.size());
+        out->subs.push_back(addition.subs[i]);
+      }
+    }
+    for (size_t i = 0; i < addition.subs.size(); ++i) {
+      const Sub& s = addition.subs[i];
+      if (s.type != D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION || s.target < 0 ||
+          index[s.target] < 0)
+        continue;  // associations of the left-out configs go with them
+      Sub copy = s;
+      copy.target = index[s.target];
+      out->subs.push_back(copy);
+    }
+  }
+  return true;
 }
 
 // The exports of a recorded state object that can have shader identifiers: hit groups, and every library export (ray
@@ -412,31 +505,94 @@ bool Install(void* native_device, std::function<void(const std::string&)> write)
   void** const vtable = *reinterpret_cast<void***>(device5);
   void** const slot = vtable + offsetof(ID3D12Device5Vtbl, CreateStateObject) / sizeof(void*);
   device5->lpVtbl->Release(device5);
-  DWORD old = 0;
-  if (!VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) return false;
-  {
-    std::lock_guard lock(g_mutex);
-    g_write = std::move(write);
-    g_original = reinterpret_cast<CreateStateObjectFn>(*slot);
-    g_hook = reinterpret_cast<void*>(&HookCreateStateObject);
-    *slot = g_hook;
-    g_slot = slot;
+  std::lock_guard lock(g_mutex);
+  g_write = std::move(write);
+  g_hook = reinterpret_cast<void*>(&HookCreateStateObject);
+  void* original = nullptr;
+  if (!Patch(slot, g_hook, &original)) return false;
+  g_original = reinterpret_cast<CreateStateObjectFn>(original);
+  g_slot = slot;
+  // AddToStateObject (ID3D12Device7), with which the game grows its pipelines.
+  ID3D12Device7* device7 = nullptr;
+  if (SUCCEEDED(device->lpVtbl->QueryInterface(device, IID_ID3D12Device7, reinterpret_cast<void**>(&device7)))) {
+    void** const vtable7 = *reinterpret_cast<void***>(device7);
+    void** const slot_add = vtable7 + offsetof(ID3D12Device7Vtbl, AddToStateObject) / sizeof(void*);
+    device7->lpVtbl->Release(device7);
+    g_hook_add = reinterpret_cast<void*>(&HookAddToStateObject);
+    void* original_add = nullptr;
+    if (Patch(slot_add, g_hook_add, &original_add)) {
+      g_original_add = reinterpret_cast<AddToStateObjectFn>(original_add);
+      g_slot_add = slot_add;
+    }
   }
-  VirtualProtect(slot, sizeof(void*), old, &old);
-  FlushInstructionCache(GetCurrentProcess(), slot, sizeof(void*));
   return true;
 }
 
 void Uninstall() {
-  if (g_slot == nullptr) return;
-  DWORD old = 0;
-  if (VirtualProtect(g_slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) {
-    if (*g_slot == g_hook) *g_slot = reinterpret_cast<void*>(g_original);
-    VirtualProtect(g_slot, sizeof(void*), old, &old);
-  }
+  Unpatch(g_slot, g_hook, reinterpret_cast<void*>(g_original));
+  Unpatch(g_slot_add, g_hook_add, reinterpret_cast<void*>(g_original_add));
   std::lock_guard lock(g_mutex);
   g_slot = nullptr;
+  g_slot_add = nullptr;
   g_write = nullptr;
+}
+
+void* BuildPipeline(void* native_device, void* game_pipeline, const void* library, size_t library_size,
+                    void** global_root_signature, std::string* why) {
+  Info info;
+  {
+    std::lock_guard lock(g_mutex);
+    if (!Merged(game_pipeline, &info, why)) return nullptr;
+  }
+  if (info.type != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE) {
+    *why = "not a ray tracing pipeline";
+    return nullptr;
+  }
+  if (!info.complete) {
+    *why = "its record is incomplete";
+    return nullptr;
+  }
+  *global_root_signature = nullptr;
+  for (const Sub& s : info.subs)
+    if (s.type == D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE) *global_root_signature = s.root_signature;
+  auto* const device = static_cast<ID3D12Device*>(native_device);
+  ID3D12Device5* device5 = nullptr;
+  if (FAILED(device->lpVtbl->QueryInterface(device, IID_ID3D12Device5, reinterpret_cast<void**>(&device5)))) {
+    *why = "no ID3D12Device5";
+    return nullptr;
+  }
+  ID3D12StateObject* ours = nullptr;
+  const HRESULT hr = Rebuild(device5, info, library, library_size, &ours);
+  device5->lpVtbl->Release(device5);
+  if (FAILED(hr) || ours == nullptr) {
+    char text[64];
+    std::snprintf(text, sizeof(text), "creation failed 0x%08lx", static_cast<unsigned long>(hr));
+    *why = text;
+    return nullptr;
+  }
+  size_t collections = 0;
+  for (const Sub& s : info.subs) collections += s.type == D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+  char text[96];
+  std::snprintf(text, sizeof(text), "%zu collections, %zu sub-objects", collections, info.subs.size() + 1);
+  *why = text;
+  return ours;
+}
+
+bool ShaderIdentifier(void* state_object, const wchar_t* name, void* out) {
+  auto* const object = static_cast<ID3D12StateObject*>(state_object);
+  ID3D12StateObjectProperties* props = nullptr;
+  if (FAILED(object->lpVtbl->QueryInterface(object, IID_ID3D12StateObjectProperties,
+                                            reinterpret_cast<void**>(&props))))
+    return false;
+  const void* const id = props->lpVtbl->GetShaderIdentifier(props, name);
+  if (id != nullptr) std::memcpy(out, id, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+  props->lpVtbl->Release(props);
+  return id != nullptr;
+}
+
+void Release(void* state_object) {
+  if (state_object != nullptr)
+    static_cast<ID3D12StateObject*>(state_object)->lpVtbl->Release(static_cast<ID3D12StateObject*>(state_object));
 }
 
 bool Known(void* state_object, std::string* summary) {
@@ -466,9 +622,8 @@ std::string CompareIdentifiers(void* native_device, void* game_pipeline, const v
   std::vector<std::wstring> names;
   {
     std::lock_guard lock(g_mutex);
-    const auto it = g_infos.find(game_pipeline);
-    if (it == g_infos.end()) return "the pipeline was not seen being created";
-    info = it->second;
+    std::string why;
+    if (!Merged(game_pipeline, &info, &why)) return why;
     CollectNames(info, &names);
   }
   if (info.type != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE) return "not a ray tracing pipeline";

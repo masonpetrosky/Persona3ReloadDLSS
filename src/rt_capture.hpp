@@ -25,5 +25,14 @@ bool Known(void* state_object, std::string* summary);
 // miss shaders) between the game's pipeline and both copies. Returns a report.
 std::string CompareIdentifiers(void* native_device, void* game_pipeline, const void* library, size_t library_size,
                                const wchar_t* raygen);
+// A ray tracing pipeline of our own: everything `game_pipeline` was created and grown with (its collections carry the
+// game's hit groups with their local root signatures, so the game's hit group tables hold in it), plus `library` (our
+// ray generation and miss shaders). Returns the new ID3D12StateObject* (release it with Release) and the game's global
+// root signature, or null with the reason in `why` (on success: a short summary).
+void* BuildPipeline(void* native_device, void* game_pipeline, const void* library, size_t library_size,
+                    void** global_root_signature, std::string* why);
+// Copies the 32-byte shader identifier of export `name` of `state_object`; false when it has none.
+bool ShaderIdentifier(void* state_object, const wchar_t* name, void* out);
+void Release(void* state_object);
 
 }  // namespace p3rdlss::rtcapture
