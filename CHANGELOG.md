@@ -22,8 +22,9 @@
   and roughness). While it runs, Unreal's own denoisers of the ray-traced shadows, AO and reflections are off, as it
   takes their raw signal. Those denoisers flicker on foliage and floors; on the potted trees in Paulownia Mall Ray
   Reconstruction leaves about a third of that flicker, at about the same cost (9.10 against 9.25 ms a frame at
-  Performance). It only changes something with the ray-traced settings on. The zip includes NVIDIA's
-  `nvngx_dlssd.dll`.
+  Performance). It only changes something with the ray-traced settings on. The ray-traced GI keeps Unreal's
+  denoiser: without it Unreal traces the GI at full resolution instead of half, 3.2 ms more for no visible
+  difference. The zip includes NVIDIA's `nvngx_dlssd.dll`.
 
 ## 0.1.1 (2026-11-03)
 

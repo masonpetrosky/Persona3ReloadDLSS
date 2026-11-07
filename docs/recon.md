@@ -385,8 +385,15 @@ shaders, DLSS's input and output, the SSAO pass's output, a one-frame pass trace
     game (Unreal's screen space denoiser), `r.DiffuseIndirect.Denoiser` and `r.RayTracing.GlobalIllumination.Denoiser`
     (a reference) 1. GPU busy (2026-11-05): super resolution 9.37 ms; Ray Reconstruction with all of Unreal's
     denoisers 11.24; without the reflections' 10.94; without the shadows' too 9.60; without the AO's too 9.12. The
-    ray traced GI without its denoiser cost 4.5 ms more (13.64; not understood, and
-    `r.RayTracing.GlobalIllumination.ScreenPercentage` is not found as a float), so its denoiser stays.
+    ray traced GI without its denoiser cost 4.5 ms more (13.64).
+  - Why (2026-11-07, `captures/shots/2026-11-07-gi-rr` with its pass traces; Ray Reconstruction on, final gather
+    GI): Unreal applies the GI's screen percentage (`r.RayTracing.GlobalIllumination.ScreenPercentage`, 50) only
+    while its GI denoiser runs, as that denoiser upsamples. With it the final gather's three ray passes are 960x540,
+    960x576 and 552,960 sorted rays (1.62 M rays); without it 1920x1080, 1920x1088 and 2,088,960 (6.25 M, 3.9 times);
+    nothing else changes. GPU busy: GI off 9.21 ms, GI with Unreal's denoiser 11.42 (+2.2), raw GI 14.62 (+5.4), GI
+    off again 9.23. The screenshots' static parts: raw against denoised GI 0.65 of 255 mean difference (two shots of
+    one state 0.41, GI against none 1.44), the raw GI 0.3 brighter. So under Ray Reconstruction the GI keeps Unreal's
+    denoiser; its stability in motion was not measured.
   - The setting (`RayReconstruction`, 174128a): while Ray Reconstruction runs (DLSS and the setting on, and it ran
     within the last 30 frames) the first three are held at 0; the setting off or F9 give them back at once. Menus and
     loading screens skip DLSS for single frames; before the 30-frame grace that flipped them six times in six seconds

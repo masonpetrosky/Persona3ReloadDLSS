@@ -196,8 +196,9 @@ struct Config {
   std::atomic<bool> rt_translucency{false};
   // DLSS Ray Reconstruction in place of super resolution: it also denoises the ray traced lighting, from guide buffers
   // made from the G-buffer (rr_guides.hlsl), so while it runs Unreal's own denoisers of the ray traced reflections, AO
-  // and shadows are off (ApplyEngineVariables). The ray traced GI keeps Unreal's: without it the GI cost 4.5 ms more
-  // in Paulownia Mall (not understood yet).
+  // and shadows are off (ApplyEngineVariables). The ray traced GI keeps Unreal's: without its denoiser Unreal traces the
+  // GI at full resolution instead of half (r.RayTracing.GlobalIllumination.ScreenPercentage only applies with it), 3.9
+  // times the rays and 3.2 ms more in Paulownia Mall, for no visible difference (docs/recon.md).
   std::atomic<bool> ray_reconstruction{false};
   // Development: frame and shader dumps for offline analysis (DevDump below), read at load.
   bool dev_dumps = false;
