@@ -108,6 +108,35 @@ Stage 0 decides.
   limit; it matters for bounces and shadows later); texture aliasing at a distance, since the game's hit shaders
   sample the full-resolution mip (no ray cone level of detail); silhouettes a pixel off.
 
+### The lights and direct light (2026-11-07, same place, build 72f491c)
+
+- Our passes now run right before the game's deferred reflection shading dispatch (Unreal's
+  `RayTracingReflectionsRGS`, the one dispatch through the material table that sets b0-b6), recorded in its
+  `dispatch_rays` event: its global bindings are what ours read (b1 View, b2 the light data's header
+  `{Count, IESLightProfileInvCount, CellCount, CellScale}`, t0 `LightDataBuffer`, t1 `LightIndices`,
+  t2 `LightCullingVolume`, t4 the sky light cubemap, t8 depth, t9-t13 G-buffer A-D and F, t14 the scene), with its
+  heaps, tables and resource states live. Ours swap in only their pipeline, a UAV table (u0-u5) and constants (b8),
+  then put the game's pipeline and UAV table back. The translucency pass (`RayTracingPrimaryRaysRGS`) binds the
+  lights at the same registers but the rest differently (no G-buffer, the scene at t7).
+- 0c passed: the light records are Unreal 4.27's `FRTLightingData`, 8 uint4 (type | position, 1 / radius | direction
+  toward the light, falloff exponent | color, specular scale | tangent, source radius | spot angles, source length,
+  soft source radius | distance fade, barn door | unused). The mall's list: 20 lights (14 spots, 4 rect, 2 point),
+  all 20 at positions the stage-0 shadow passes had in their constants.
+- The debug rays from there match as before (base color median 0.0023, normals 0.07 degrees). The game's GBufferC
+  view decodes sRGB. The shop windows' interiors stay flat gray in ray tracing with translucency ignored too: the
+  game's ray tracing version of that material is simpler (as its own reflections see it).
+- Direct light, brute force (`PtDirectRayGen`: every light, Unreal's default lit shading, a shadow ray each with the
+  game's shadow conventions; rect lights as points for now), frame 17135 in the rotunda: light reaches 74% of the
+  surfaces, 10% of those fully shadowed (the characters' shadows sharp and in place). Against the scene color at
+  the TAA it never overshoots (0.03% of pixels by 2x), and where it dominates it explains 72% (median) to 93% (90th
+  percentile) of it: the units hold. But it is 5-15% of the rotunda's light overall. The rest is baked: Unreal leaves
+  static lights with valid precomputed lighting out of the ray tracing light list (their light is in the
+  lightmaps), plus sky, emissive surfaces and the game's GI.
+- So in baked areas, path tracing from the game's light list adds to the baked lighting (the dynamic lights'
+  shadows, bounce light, and emissive surfaces such as the shop signs as lights) rather than replacing it; the
+  material shaders' `PackedIndirectIrradiance` (the lightmaps at a hit) can light secondary hits. Areas lit
+  dynamically (Tartarus, generated per floor, likely) are where all of the game's light is in the list.
+
 ## Rendering, once the crux is solved
 
 - Primary visibility from the G-buffer (no primary rays).
@@ -133,8 +162,8 @@ Stage 0 decides.
 1. First, the game's materials at secondary hits: `AddToStateObject` recorded too; our own pipeline from the game's
    material collections plus our ray generation and miss shaders; the payload's packing decoded from the material
    shaders; a debug view of the base color the game's hit shaders return for a primary ray. Check: it matches the
-   G-buffer's base color on opaque surfaces (passed 2026-11-07, see the findings above). Then the light buffer (0c),
-   then direct light from all lights with ray-traced shadows, then with
+   G-buffer's base color on opaque surfaces (passed 2026-11-07, see the findings above). Then the light buffer (0c,
+   passed), then direct light from all lights with ray-traced shadows (brute force, done: the reference), then with
    ReSTIR DI. Check: a debug view of it against the
    game's own lighting on static surfaces (similar brightness where both shadow alike), shown to the user.
 2. One bounce with ReSTIR GI. Check: added light within 10% of the brute-force reference of 2026-11-07
