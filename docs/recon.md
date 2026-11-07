@@ -394,6 +394,16 @@ shaders, DLSS's input and output, the SSAO pass's output, a one-frame pass trace
     off again 9.23. The screenshots' static parts: raw against denoised GI 0.65 of 255 mean difference (two shots of
     one state 0.41, GI against none 1.44), the raw GI 0.3 brighter. So under Ray Reconstruction the GI keeps Unreal's
     denoiser; its stability in motion was not measured.
+  - How much bounce light the final gather leaves out (2026-11-07, `captures/shots/2026-11-07-gi-reference`, a busy
+    view of the mall's arcade; dev\rt.txt `gibounces= gispp= gisky= gilights=`; the game's own values -1, -1, 0, 256).
+    A near-reference: brute force with 3 bounces, 4 samples per pixel, the sky light evaluated and up to 256 lights
+    (27.1 ms against 9.15 with GI off). Displayed luminance against GI off, 32x32 blocks of static scenery only (79%
+    of the frame): final gather median +1.1%, mean +2.1%, 90th percentile +5.5%, 99th +22.6%; brute force at the
+    game's settings +1.3, +2.5, +6.0, +24.1%; the reference +2.0, +2.8, +8.0, +28.0%. The reference adds 5% or more
+    over the final gather on 3.1% of the static frame, 10% or more on 0.7%: a faint sky bounce on the arched upper
+    facade, a little more in recesses. Here the light is direct light and the game's own fill, lit for a game without
+    GI, so a better GI (ReSTIR GI with a radiance cache converges to the same reference) would mostly be cleaner, not
+    brighter. Darker places (Tartarus, night) not measured yet.
   - The setting (`RayReconstruction`, 174128a): while Ray Reconstruction runs (DLSS and the setting on, and it ran
     within the last 30 frames) the first three are held at 0; the setting off or F9 give them back at once. Menus and
     loading screens skip DLSS for single frames; before the 30-frame grace that flipped them six times in six seconds
