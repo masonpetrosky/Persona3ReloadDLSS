@@ -195,7 +195,9 @@ struct Config {
   // The same for translucency (r.RayTracing.Translucency held at 1; the game's -1 leaves it to the post process).
   std::atomic<bool> rt_translucency{false};
   // DLSS Ray Reconstruction in place of super resolution: it also denoises the ray traced lighting, from guide buffers
-  // made from the G-buffer (rr_guides.hlsl). Development so far (dev\rt.txt rr=), read at load.
+  // made from the G-buffer (rr_guides.hlsl), so while it runs Unreal's own denoisers of the ray traced reflections, AO
+  // and shadows are off (ApplyEngineVariables). The ray traced GI keeps Unreal's: without it the GI cost 4.5 ms more
+  // in Paulownia Mall (not understood yet).
   std::atomic<bool> ray_reconstruction{false};
   // Development: frame and shader dumps for offline analysis (DevDump below), read at load.
   bool dev_dumps = false;
@@ -335,7 +337,13 @@ EngineVariable<int32_t> g_denoisers[kDenoiserCount];
 std::atomic<int> g_denoiser_modes[kDenoiserCount] = {-1, -1, -1, -1, -1};
 EngineVariable<float> g_gi_percent;  // r.RayTracing.GlobalIllumination.ScreenPercentage
 std::atomic<float> g_gi_percent_mode{-1.0f};
-std::atomic<bool> g_rr_from_ini{false};  // RayReconstruction as the ini has it (dev\rt.txt "game" goes back to it)
+// The RayReconstruction setting (the ini's, then the overlay's), as dev\rt.txt rr= overrides it until "game".
+std::atomic<bool> g_rr_from_ini{false};
+// While Ray Reconstruction runs, the first kRrDenoisers of Unreal's denoisers above (reflections, AO, shadows) are off
+// unless dev\rt.txt or the overlay's development switches say otherwise. It runs: it ran in the last two frames.
+constexpr int kRrDenoisers = 3;
+std::atomic<bool> g_rr_available{false};    // NGX offers it (nvngx_dlssd.dll, an RTX GPU, a recent driver)
+std::atomic<uint64_t> g_rr_last_frame{0};   // g_frame when Ray Reconstruction last ran
 std::atomic<uint32_t> g_rt_rays_now{0}, g_rt_builds_now{0}, g_rt_top_now{0};
 std::atomic<uint32_t> g_rt_rays_last{0}, g_rt_builds_last{0}, g_rt_top_last{0};
 std::atomic<uint32_t> g_rt_ray_width{0}, g_rt_ray_height{0};  // the last ray dispatch's size
@@ -511,6 +519,7 @@ void SaveConfig() {
   WriteFloat(L"RayTracedAOCharacters", g_config.rt_ao_characters);
   WriteInt(L"RayTracedGI", g_config.rt_gi);
   WriteInt(L"RayTracedTranslucency", g_config.rt_translucency);
+  WriteInt(L"RayReconstruction", g_rr_from_ini);  // not dev\rt.txt's rr=
   for (const wchar_t* const test_key : {L"SsaoNoise", L"SsaoNoiseFix"})  // test builds' keys
     WritePrivateProfileStringW(L"Persona3ReloadDLSS", test_key, nullptr, g_ini_path.c_str());
 }
@@ -2650,7 +2659,8 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
   if (g_dlss.has_feature() &&
       (g_dlss.feature_width() != width || g_dlss.feature_height() != height ||
        !g_dlss.accepts(render_width, render_height) || std::fabs(g_dlss.feature_scale() - scale) > 0.01f ||
-       g_dlss.feature_preset() != g_config.preset || g_dlss.feature_auto_exposure() == game_exposure ||
+       g_dlss.feature_preset() != g_config.preset ||
+       (!want_rr && g_dlss.feature_auto_exposure() == game_exposure) ||  // Ray Reconstruction takes no exposure
        g_dlss.feature_ray_reconstruction() != want_rr)) {
     g_recreate = true;  // the old feature may still be in flight; it is released at the present once the GPU is idle
     return false;
@@ -2781,6 +2791,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
     DevDumpFrame(cmd_list, color, render_width, render_height, output, width, height, json);
   }
   g_last_dlss_frame = frame;
+  if (g_dlss.feature_ray_reconstruction()) g_rr_last_frame = frame;
   g_render_width = render_width;
   g_render_height = render_height;
   g_last_jitter_x = jitter_x;
@@ -3086,8 +3097,10 @@ void StartNvidia(ID3D12Device* device) {
   fs::create_directories(log_dir, ec);
   Log(reshade::log::level::info, "Starting NGX ...");
   if (g_dlss.Init(device, g_data_dir.wstring(), log_dir.wstring())) {
+    g_rr_available = g_dlss.ray_reconstruction_available();
     g_dlss_available = true;
-    Log(reshade::log::level::info, "DLSS is available.");
+    Log(reshade::log::level::info, g_rr_available ? "DLSS is available, Ray Reconstruction too."
+                                                  : "DLSS is available (Ray Reconstruction is not).");
   } else {
     Log(reshade::log::level::warning, "DLSS unavailable: " + g_dlss.status());
   }
@@ -3193,6 +3206,8 @@ void OnDestroyDevice(device* dev) {
   g_nvidia_ready = false;
   g_nvidia_started = false;
   g_dlss_available = false;
+  g_rr_available = false;
+  g_rr_last_frame = 0;
   g_device = nullptr;
 }
 
@@ -3228,8 +3243,14 @@ void ApplyEngineVariables() {
       Log(reshade::log::level::info, text);
     }
   }
-  for (int i = 0; i < kDenoiserCount; ++i) {  // development: dev\rt.txt
-    const int mode = g_denoiser_modes[i];
+  // Unreal's denoisers: off while Ray Reconstruction runs, as it takes the ray traced signal as it is (it ran in the
+  // last two frames: turned off, F9 or a frame of the game's TAA, they are back before the game's TAA shows them raw
+  // for more than a frame or two). Development: dev\rt.txt or the overlay's switches.
+  const uint64_t rr_frame = g_rr_last_frame.load();
+  const bool rr_running = rr_frame != 0 && rr_frame + 2 >= g_frame.load();
+  for (int i = 0; i < kDenoiserCount; ++i) {
+    int mode = g_denoiser_modes[i];
+    if (mode < 0 && rr_running && i < kRrDenoisers) mode = 0;
     static bool overridden[kDenoiserCount] = {};
     if ((mode >= 0) != overridden[i] && g_denoisers[i].values.load() != nullptr) {
       overridden[i] = mode >= 0;
@@ -3264,7 +3285,7 @@ void ApplyEngineVariables() {
   if (int32_t* const samples = g_taa_samples.load()) {
     int32_t want = dlss && g_config.jitter_phases > 0 ? g_config.jitter_phases : samples[0];
     // Ray Reconstruction wants at least 32 positions (its integration guide); the cap below still applies.
-    if (dlss && g_config.ray_reconstruction && want < 32) want = 32;
+    if (dlss && g_config.ray_reconstruction && g_rr_available && want < 32) want = 32;
     const float render_scale = RenderScale();
     if (dlss && g_config.upsampling_path && g_taa_upsampling.load() != nullptr && render_scale < 1.0f)
       want = (std::min)(want, (std::max)(1, static_cast<int32_t>(127.0f * render_scale * render_scale)));
@@ -3396,14 +3417,18 @@ void OnOverlay(effect_runtime*) {
   int index = 0;
   for (int i = 0; i < kPresetCount; ++i)
     if (kPresetValues[i] == g_config.preset) index = i;
+  const bool rr_chosen = g_config.ray_reconstruction && g_rr_available;
+  ImGui::BeginDisabled(rr_chosen);
   if (ImGui::Combo("Preset", &index, preset_names, kPresetCount)) {
     g_config.preset = kPresetValues[index];
     g_recreate = true;
     SaveConfig();
   }
+  ImGui::EndDisabled();
   ImGui::SetItemTooltip("NVIDIA's default picks per mode: K (transformer) for DLAA, Quality and Balanced, M for "
                         "Performance, L for Ultra Performance.\nA letter here applies to every mode. L and M cost more "
-                        "than K (much more on RTX 20 and 30 cards); E is the older CNN model, about half of K's cost.");
+                        "than K (much more on RTX 20 and 30 cards); E is the older CNN model, about half of K's cost.\n"
+                        "Super resolution only: Ray Reconstruction (below) always runs NVIDIA's default.");
 
   if (ImGui::SliderInt("Jitter phases", &g_config.jitter_phases, 0, 32)) g_reset = true;
   if (ImGui::IsItemDeactivatedAfterEdit()) SaveConfig();
@@ -3425,7 +3450,8 @@ void OnOverlay(effect_runtime*) {
                         "(r.ViewTextureMipBias.Offset). NVIDIA recommends -1.0 for DLAA. If fine, high-contrast "
                         "textures shimmer or show moire in motion, move it toward 0. The game's own TAA path uses 0.");
   if (ImGui::Checkbox("Game exposure", &g_config.game_exposure)) SaveConfig();
-  ImGui::SetItemTooltip("Give DLSS the game's eye adaptation exposure. Off lets DLSS estimate one.");
+  ImGui::SetItemTooltip("Give DLSS the game's eye adaptation exposure. Off lets DLSS estimate one. Super resolution "
+                        "only: Ray Reconstruction takes no exposure.");
   bool blue_noise = g_config.ssao_blue_noise;
   if (ImGui::Checkbox("Blue-noise SSAO", &blue_noise)) {
     g_config.ssao_blue_noise = blue_noise;
@@ -3487,6 +3513,21 @@ void OnOverlay(effect_runtime*) {
   ImGui::SetItemTooltip("Glass and other see-through surfaces from the game's own ray tracing, with ray traced "
                         "reflections and refraction, instead of its rasterized translucency. Costs about 0.6 ms a "
                         "frame in Paulownia Mall at Performance on an RTX 5070 Ti. Needs a ray tracing (RTX) card.");
+  bool rr = g_config.ray_reconstruction;
+  ImGui::BeginDisabled(g_nvidia_ready && !g_rr_available);
+  if (ImGui::Checkbox("DLSS Ray Reconstruction", &rr)) {
+    g_config.ray_reconstruction = rr;
+    g_rr_from_ini = rr;
+    SaveConfig();
+    Log(reshade::log::level::info, rr ? "Ray Reconstruction on." : "Ray Reconstruction off (super resolution).");
+  }
+  ImGui::EndDisabled();
+  ImGui::SetItemTooltip("DLSS's upscaler that also denoises, in place of its super resolution: it cleans up the ray "
+                        "traced shadows, AO, reflections and translucency itself, from the frame's surfaces (their "
+                        "colors, normals and roughness), and Unreal's own denoisers of the shadows, AO and "
+                        "reflections are off while it runs. About the same cost as super resolution with those "
+                        "denoisers in Paulownia Mall. Only does something with the ray tracing settings above; needs "
+                        "an RTX card and nvngx_dlssd.dll in the Persona3ReloadDLSS folder.");
 
   ImGui::Separator();
   if (ImGui::Checkbox("NVIDIA Reflex low latency", &g_config.reflex)) SaveConfig();
@@ -3592,6 +3633,24 @@ void OnOverlay(effect_runtime*) {
   if (g_config.rt_translucency && g_rt_vars[kRtTranslucency].values.load() != nullptr)
     ImGui::Text("Ray-traced translucency: r.RayTracing.Translucency %d (the game's %d)",
                 g_rt_vars[kRtTranslucency].Value(), g_rt_vars[kRtTranslucency].Game());
+  if (g_config.ray_reconstruction) {
+    const uint64_t rr_frame = g_rr_last_frame.load();
+    if (g_nvidia_ready && !g_rr_available) {
+      ImGui::TextWrapped("Ray Reconstruction: not available (it needs nvngx_dlssd.dll in the Persona3ReloadDLSS "
+                         "folder, an RTX GPU and a recent driver); super resolution instead");
+    } else if (rr_frame != 0 && rr_frame + 2 >= g_frame.load()) {
+      static const char* const kNames[kRrDenoisers] = {"reflections", "AO", "shadows"};
+      std::string denoisers;
+      for (int i = 0; i < kRrDenoisers; ++i)
+        denoisers += std::string(i ? ", " : "") + kNames[i] + " " +
+                     (g_denoisers[i].values.load() == nullptr ? "not found"
+                      : g_denoisers[i].Value() == 0           ? "off"
+                                                              : "on");
+      ImGui::TextWrapped("Ray Reconstruction: running; Unreal's denoisers: %s", denoisers.c_str());
+    } else {
+      ImGui::TextUnformatted("Ray Reconstruction: not running this frame");
+    }
+  }
   if (g_config.dev_dumps) {
     ImGui::Separator();
     bool no_ssao = g_dev_no_ssao.load();
@@ -3623,14 +3682,8 @@ void OnOverlay(effect_runtime*) {
     ImGui::Text("Last frame: %u ray dispatches (the last %ux%u), %u acceleration structure builds (%u top level)",
                 g_rt_rays_last.load(), g_rt_ray_width.load(), g_rt_ray_height.load(), g_rt_builds_last.load(),
                 g_rt_top_last.load());
-    bool rr = g_config.ray_reconstruction;
-    if (ImGui::Checkbox("DLSS Ray Reconstruction in place of super resolution", &rr)) {
-      g_config.ray_reconstruction = rr;
-      Log(reshade::log::level::info, rr ? "Development: Ray Reconstruction on." : "Development: Ray Reconstruction off.");
-    }
-    ImGui::Text("Ray Reconstruction: %s", g_dlss.feature_ray_reconstruction()     ? "running"
-                                          : g_dlss.ray_reconstruction_available() ? "available, not running"
-                                                                                  : "not available");
+    ImGui::TextUnformatted("Development: Unreal's denoisers (\"The game's\": off under Ray Reconstruction for the "
+                           "first three)");
     static const char* const kDenoiserModes[] = {"The game's", "Off", "Default", "Screen space"};
     static const char* const kDenoiserLabels[kDenoiserCount] = {"Reflections denoiser", "AO denoiser",
                                                                 "Shadow denoiser", "Diffuse indirect denoiser",
