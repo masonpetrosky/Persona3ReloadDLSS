@@ -16,8 +16,8 @@ Installing
 ----------
 1. Open the game's folder: in Steam, right-click Persona 3 Reload > Manage > Browse local files.
 2. Extract this zip there, so its P3R folder merges with the game's. P3R\Binaries\Win64 then holds
-   Persona3ReloadDLSS.addon64, Persona3ReloadDLSS.ini and the Persona3ReloadDLSS folder (NVIDIA's nvngx_dlss.dll,
-   this file and the licenses), next to ReShade's dxgi.dll.
+   Persona3ReloadDLSS.addon64, Persona3ReloadDLSS.ini and the Persona3ReloadDLSS folder (NVIDIA's nvngx_dlss.dll and
+   nvngx_dlssd.dll, this file and the licenses), next to ReShade's dxgi.dll.
 
 Updating: extract the new zip the same way; skip Persona3ReloadDLSS.ini if you want to keep your settings.
 
@@ -44,6 +44,10 @@ Using it
     subtle in brightly lit places, at about 2.2 ms a frame. Needs an RTX card.
   - Ray-traced translucency: off by default. Glass and other see-through surfaces from the game's ray tracing,
     with ray-traced reflections and refraction, at about 0.6 ms a frame. Needs an RTX card.
+  - DLSS Ray Reconstruction: off by default. DLSS's upscaler that also denoises: with the ray-traced settings above,
+    it cleans up their shadows, AO and reflections itself, in place of Unreal's own denoisers, which flicker on
+    foliage and floors (on the potted trees in Paulownia Mall about three times as much). About the same cost; flat
+    textures come out a little softer. Uses nvngx_dlssd.dll.
 - ReShade.log in P3R\Binaries\Win64 has the add-on's messages, prefixed [P3RDLSS].
 
 HDR
@@ -78,8 +82,8 @@ Known limitations
 Licenses
 --------
 The add-on's own code is MIT licensed (licenses\LICENSE.txt). Persona3ReloadDLSS.addon64 contains NVIDIA's DLSS SDK
-library, and nvngx_dlss.dll is NVIDIA's DLSS runtime; both are under NVIDIA's RTX SDKs license
-(licenses\NVIDIA-RTX-SDKs-LICENSE.txt). The add-on also contains NVIDIA's NVAPI library (licenses\NVAPI-LICENSE.txt)
+library, and nvngx_dlss.dll and nvngx_dlssd.dll are NVIDIA's DLSS and DLSS Ray Reconstruction runtimes; all are under
+NVIDIA's RTX SDKs license (licenses\NVIDIA-RTX-SDKs-LICENSE.txt). The add-on also contains NVIDIA's NVAPI library (licenses\NVAPI-LICENSE.txt)
 and code from ReShade (licenses\ReShade-LICENSE.md), and uses Dear ImGui's headers (licenses\ImGui-LICENSE.txt). Not
 affiliated with or endorsed by ATLUS, SEGA or NVIDIA. Persona is a trademark of ATLUS; NVIDIA, DLSS and Reflex are
 trademarks of NVIDIA Corporation.

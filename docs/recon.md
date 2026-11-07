@@ -295,7 +295,9 @@ shaders, DLSS's input and output, the SSAO pass's output, a one-frame pass trace
   groups), a second ray pass over all 2,088,960 sorted rays (deferred material shading), Unreal's reflection denoiser
   (three 240x135 compute passes: `b9b914c7`, `a9437076`, `95f1f761`) and a full-screen composite (PS `a9bea77f`). The
   dorm lounge uses the planar reflection instead (a second render of the scene at 75% of the output). The user: the
-  mall's floor reflections look clean under DLSS, so Ray Reconstruction is not needed for them.
+  mall's floor reflections look clean under DLSS, so Ray Reconstruction is not needed for them. (2026-11-07, with ray
+  traced shadows and AO on: the floor around the lit tile flickers under Unreal's denoisers and Ray Reconstruction
+  calms it; see Ray Reconstruction below.)
 - `r.RayTracing.Shadows` 1: 20 ray passes, one per shadowed light over its screen rectangle (one 1920x1080, the
   directional light; 19 local lights from 138x950 to 1147x1056), and the shadow maps' draws go (2233 draws in the traced
   frame, 1860 with ray traced shadows). PresentMon in the mall at Performance (`captures/shots/2026-11-03-rt`): the
@@ -361,3 +363,51 @@ shaders, DLSS's input and output, the SSAO pass's output, a one-frame pass trace
     brighter; the strongest are dim surfaces facing away from the lights (the fountain's upper bowl, 1.5x; a pillar
     beside a lit sign, 1.9x with final gather). Single GI fireflies (up to 10) come out of DLSS at ordinary values.
   - Setting `RayTracedGI` (final gather, off by default).
+- DLSS Ray Reconstruction (2026-11-05 to 11-07, Paulownia Mall, Performance; `captures/shots/2026-11-05-rr`,
+  `captures/shots/2026-11-07-rr-trees`, `captures/clips/2026-11-07-rr-trees`):
+  - NGX feature DLSSD (`nvngx_dlssd.dll` 310.9.1), created with the unified denoiser, the roughness packed in the
+    normals' .w, hardware depth and the flags MVLowRes, DepthInverted and IsHDR. It takes no exposure texture and no
+    auto-exposure (the integration guide, 3.7), only the pre-exposure; NVIDIA's default preset for every mode. Each
+    feature has its own NGX parameter block: with a shared one, super resolution after a switch back read Ray
+    Reconstruction's stale matrix pointers and NGX warned "WorldToScreenMatrix not invertible" every frame (2a3d828).
+  - Guides (`src/rr_guides.hlsl`, RGBA16F at the input size). The base pass binds six render targets; GBufferA
+    (R10G10B10A2, normal × 0.5 + 0.5), GBufferB (B8G8R8A8: metallic, specular, roughness, shading model | flags << 4)
+    and GBufferC (B8G8R8A8 sRGB, base color) are captured at that bind, their states followed through the barriers.
+    Diffuse albedo base × (1 − metallic), as Unreal's DiffuseColor; specular albedo the guide's EnvBRDFApprox2 of
+    F0 = lerp(0.08 × specular, base, metallic), roughness² and N·V (view space, the view ray from the projection);
+    world-space normals with the linear roughness. Sky (reverse-Z depth 0) and unlit pixels get NVIDIA's defaults
+    (albedo 0.5, specular 0, normal and roughness 0).
+  - Matrices from the View uniform buffer: rows 0-3 TranslatedWorldToClip (jittered), rows 12-15
+    TranslatedWorldToView (the rotation, no translation); ViewToClip = (that rotation)ᵀ × TranslatedWorldToClip
+    (P00 1.3032, P11 2.3168 at 16:9, near plane 10, the jitter in row 2).
+  - Jitter: at least 32 phases (the guide), within the game's signed-byte limit of 127 × scale²: 31 at Performance.
+  - Unreal's denoisers: `r.Reflections.Denoiser`, `r.AmbientOcclusion.Denoiser` and `r.Shadow.Denoiser` are 2 in the
+    game (Unreal's screen space denoiser), `r.DiffuseIndirect.Denoiser` and `r.RayTracing.GlobalIllumination.Denoiser`
+    (a reference) 1. GPU busy (2026-11-05): super resolution 9.37 ms; Ray Reconstruction with all of Unreal's
+    denoisers 11.24; without the reflections' 10.94; without the shadows' too 9.60; without the AO's too 9.12. The
+    ray traced GI without its denoiser cost 4.5 ms more (13.64; not understood, and
+    `r.RayTracing.GlobalIllumination.ScreenPercentage` is not found as a float), so its denoiser stays.
+  - The setting (`RayReconstruction`, 174128a): while Ray Reconstruction runs (DLSS and the setting on, and it ran
+    within the last 30 frames) the first three are held at 0; the setting off or F9 give them back at once. Menus and
+    loading screens skip DLSS for single frames; before the 30-frame grace that flipped them six times in six seconds
+    on the way to the title screen.
+  - The image (2026-11-07, the potted trees beside the shutter, still camera; ray traced shadows, AO and translucency
+    on, the game's reflections on). The user: the trees "look terribly noisy with ray reconstruction off and perfect
+    with it on". Screenshots on, off, on: under Unreal's denoisers the trees' fine luminance variation (std of a 3x3
+    Laplacian) is 16 to 18% higher and the gaps between leaves lighter (50% of pixels under 40 of 255 against 57%);
+    under Ray Reconstruction flat textures are about 10% softer by the same measure (the shutter). Recorded with
+    ffmpeg's ddagrab (scRGB, the game capped at 60 fps, every frame) and mapped to SDR like the screenshots, the
+    per-pixel temporal standard deviation of the luminance over 120 frames: right tree 1.12 and 1.17 (off, twice)
+    against 0.41, the middle tree's top 1.28 and 1.26 against 0.43, the shutter, which has no ray traced noise, 0.26 to
+    0.28 in all three. The floor around the lit tile flickers under Unreal's denoisers too. PresentMon: 9.10 ms
+    (109.6 fps) against 9.25 ms (107.7 fps).
+  - Distribution: the guide's chapter 4.2 says the SDK package's DLLs must not be distributed and to ask NVIDIA for a
+    distributable one; that text is from the NDA package and about its debug overlays. The public SDK's release
+    `nvngx_dlssd.dll` is under the same NVIDIA RTX SDKs license as `nvngx_dlss.dll` (1c: the SDK's software may be
+    distributed in object code as part of an application with material additional functionality), so the release
+    zip carries both.
+  - Recording HDR with ffmpeg (9.0.1): ddagrab's 10-bit format is the SDR picture (sRGB of scRGB clipped at 80 nits,
+    while half of this scene is brighter), its 16-bit format scRGB. ffmpeg's converter clamps that float input to 0..1
+    (to any planar float format), so the frames go to disk raw, about 1 GB/s at 1920x1080 and 60 fps: 5 s bursts keep
+    up; 28 s in one go fell to 36 fps, and a fourth burst in a row lost three of every four frames once Windows' write
+    cache had filled. `-fps_mode passthrough` with `dup_frames=0` writes each new frame once.

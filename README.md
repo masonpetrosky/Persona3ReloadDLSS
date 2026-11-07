@@ -30,6 +30,14 @@ Unreal's SSAO rotates its samples by a 4x4 tile of noise that steps with the cam
 a fine lattice on skin and in corners. While DLSS runs, the add-on fills that noise texture with spatiotemporal blue
 noise instead (64 frames made by `tools/make_stbn.py`, a new one every frame) and zeroes the step.
 
+With `RayReconstruction` the add-on creates DLSS Ray Reconstruction instead of super resolution. Its guide buffers
+come from the game's G-buffer, captured where the base pass binds it (`src/rr_guides.hlsl`): the diffuse albedo
+(base color × (1 − metallic)), the specular albedo (NVIDIA's `EnvBRDFApprox2` of Unreal's F0, the roughness and
+N·V) and the world-space normals with the roughness, plus the camera's world-to-view and view-to-clip matrices from
+the view's constants. While it runs, Unreal's own denoisers of the ray-traced shadows, AO and reflections are off
+(`r.Shadow.Denoiser`, `r.AmbientOcclusion.Denoiser`, `r.Reflections.Denoiser` 0), as Ray Reconstruction takes their
+raw signal, and the jitter gets at least 32 phases (31 at Performance).
+
 ## Requirements
 
 An NVIDIA RTX GPU and ReShade 6.8 or newer with full add-on support, as `dxgi.dll` in `P3R\Binaries\Win64`. Works
@@ -48,9 +56,10 @@ From a release zip: extract it into the game's folder (Steam: Manage, Browse loc
 merges with the game's; the README.txt it puts in `P3R\Binaries\Win64\Persona3ReloadDLSS` has the details.
 
 From the build, with the game closed: `tools\deploy.ps1` copies `Persona3ReloadDLSS.addon64`, the default
-`Persona3ReloadDLSS.ini` (`package\`, only when there is none) and `Persona3ReloadDLSS\nvngx_dlss.dll` into the game's
-`P3R\Binaries\Win64` folder, after copying anything it replaces to a backup folder; `-Dev` installs NVIDIA's developer
-DLL instead (watermark, more logging) and `-Uninstall` removes the add-on's files again.
+`Persona3ReloadDLSS.ini` (`package\`, only when there is none) and NVIDIA's `nvngx_dlss.dll` and `nvngx_dlssd.dll`
+(Ray Reconstruction) into the game's `P3R\Binaries\Win64` folder (the DLLs in `Persona3ReloadDLSS\`), after copying
+anything it replaces to a backup folder; `-Dev` installs NVIDIA's developer DLL instead (watermark, more logging) and
+`-Uninstall` removes the add-on's files again.
 
 ## Settings
 
@@ -75,6 +84,7 @@ what the add-on is doing. The add-on logs to `ReShade.log`, prefixed `[P3RDLSS]`
 | `RayTracedAOCharacters` | 0.35 | The share of that occlusion the characters (and the other movable objects, such as benches and shutters) keep, 0 to 0.5: 0.35 is about SSAO's strength on them; past 0.5 their toon shading would brighten their lit parts too much |
 | `RayTracedGI` | 0 | 1: global illumination from the game's own ray tracing (`r.RayTracing.GlobalIllumination` 2, final gather; the game leaves it to its post process settings): light bouncing off lit surfaces onto what faces away from the lights. Subtle in brightly lit places. Under it the game's composite takes the AO from another texture, which the add-on corrects for the characters too (see `RayTracedAOCharacters`); the characters keep all of the GI. About 2.2 ms a frame in Paulownia Mall at Performance on an RTX 5070 Ti (the brute force method, 2.5 times as expensive, looked no better); needs a ray tracing card |
 | `RayTracedTranslucency` | 0 | 1: glass and other see-through surfaces from the game's own ray tracing (`r.RayTracing.Translucency`, which the game leaves to its post process settings), with ray traced reflections and refraction. About 0.6 ms a frame there; needs a ray tracing card |
+| `RayReconstruction` | 0 | 1: DLSS Ray Reconstruction in place of super resolution: DLSS's upscaler that also denoises the ray-traced lighting, from guide buffers made from the game's G-buffer. While it runs, Unreal's own denoisers of the ray-traced shadows, AO and reflections are off; they flicker on foliage and floors, and on the potted trees in Paulownia Mall Ray Reconstruction leaves about a third of that flicker, at about the same cost (9.10 against 9.25 ms a frame at Performance on an RTX 5070 Ti). Flat textures come out a little softer. Always NVIDIA's default preset, and it takes no exposure (`Preset` and `GameExposure` are for super resolution). Only changes something with the ray-traced settings on; needs `Persona3ReloadDLSS\nvngx_dlssd.dll` |
 | `MotionVectors` | 0 | development: 1 camera motion only, 2 none |
 
 ## HUD fix (a second add-on)

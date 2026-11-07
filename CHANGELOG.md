@@ -17,6 +17,13 @@
   character pass division; the add-on's AO correction now runs there too, and the characters keep all of the GI.
 - Ray-traced translucency (`RayTracedTranslucency`, off by default): glass and other see-through surfaces from the
   game's ray tracing, at about 0.6 ms a frame.
+- DLSS Ray Reconstruction (`RayReconstruction`, off by default): DLSS's denoising upscaler in place of its super
+  resolution, fed with guide buffers the add-on makes from the game's G-buffer (diffuse and specular albedo, normals
+  and roughness). While it runs, Unreal's own denoisers of the ray-traced shadows, AO and reflections are off, as it
+  takes their raw signal. Those denoisers flicker on foliage and floors; on the potted trees in Paulownia Mall Ray
+  Reconstruction leaves about a third of that flicker, at about the same cost (9.10 against 9.25 ms a frame at
+  Performance). It only changes something with the ray-traced settings on. The zip includes NVIDIA's
+  `nvngx_dlssd.dll`.
 
 ## 0.1.1 (2026-11-03)
 

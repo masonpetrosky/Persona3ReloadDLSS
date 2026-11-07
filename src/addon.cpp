@@ -340,7 +340,7 @@ std::atomic<float> g_gi_percent_mode{-1.0f};
 // The RayReconstruction setting (the ini's, then the overlay's), as dev\rt.txt rr= overrides it until "game".
 std::atomic<bool> g_rr_from_ini{false};
 // While Ray Reconstruction runs, the first kRrDenoisers of Unreal's denoisers above (reflections, AO, shadows) are off
-// unless dev\rt.txt or the overlay's development switches say otherwise. It runs: it ran in the last two frames.
+// unless dev\rt.txt or the overlay's development switches say otherwise (ApplyEngineVariables).
 constexpr int kRrDenoisers = 3;
 std::atomic<bool> g_rr_available{false};    // NGX offers it (nvngx_dlssd.dll, an RTX GPU, a recent driver)
 std::atomic<uint64_t> g_rr_last_frame{0};   // g_frame when Ray Reconstruction last ran
@@ -3243,11 +3243,15 @@ void ApplyEngineVariables() {
       Log(reshade::log::level::info, text);
     }
   }
-  // Unreal's denoisers: off while Ray Reconstruction runs, as it takes the ray traced signal as it is (it ran in the
-  // last two frames: turned off, F9 or a frame of the game's TAA, they are back before the game's TAA shows them raw
-  // for more than a frame or two). Development: dev\rt.txt or the overlay's switches.
+  // Unreal's denoisers: off while Ray Reconstruction runs, as it takes the ray traced signal as it is. It runs: DLSS and
+  // the setting are on and it ran within the last kRrGrace frames, so the setting off or F9 give the game its
+  // denoisers back at once, while menus and loading screens, which skip DLSS for a frame or a few at a time, do not
+  // flip them back and forth (2026-11-07: six times in six seconds on the way to the title screen). Development:
+  // dev\rt.txt or the overlay's switches.
+  constexpr uint64_t kRrGrace = 30;
   const uint64_t rr_frame = g_rr_last_frame.load();
-  const bool rr_running = rr_frame != 0 && rr_frame + 2 >= g_frame.load();
+  const bool rr_running = g_config.enabled && g_config.ray_reconstruction && rr_frame != 0 &&
+                          rr_frame + kRrGrace >= g_frame.load();
   for (int i = 0; i < kDenoiserCount; ++i) {
     int mode = g_denoiser_modes[i];
     if (mode < 0 && rr_running && i < kRrDenoisers) mode = 0;

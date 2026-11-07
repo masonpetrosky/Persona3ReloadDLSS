@@ -1,8 +1,8 @@
 # Packs the release zips from the built add-ons, laid out like the game's folder so that extracting one into it
 # installs it where tools\deploy.ps1 and tools\deploy_hud_fix.ps1 do:
 #   dist\Persona3ReloadDLSS-<version>.zip    P3R\Binaries\Win64\Persona3ReloadDLSS.addon64, its default .ini, and the
-#                                            Persona3ReloadDLSS folder (NVIDIA's release nvngx_dlss.dll, README.txt,
-#                                            licenses)
+#                                            Persona3ReloadDLSS folder (NVIDIA's release nvngx_dlss.dll and
+#                                            nvngx_dlssd.dll, README.txt, licenses)
 #   dist\Persona3ReloadHudFix-<version>.zip  P3R\Binaries\Win64\Persona3ReloadHudFix.addon64 and the
 #                                            Persona3ReloadHudFix folder (README.txt, licenses)
 # ReShade is not included. Build first (build.ps1); the version comes from CMakeLists.txt.
@@ -62,7 +62,10 @@ New-ReleaseZip "Persona3ReloadDLSS-$version" {
   Copy-Text (Join-Path $package 'Persona3ReloadDLSS.ini') (Join-Path $win64 'Persona3ReloadDLSS.ini')
   $folder = Join-Path $win64 'Persona3ReloadDLSS'
   New-Item -ItemType Directory -Force $folder | Out-Null
+  # NVIDIA's release DLLs from the public SDK, distributable inside an application under its RTX SDKs license (1c);
+  # the developer DLLs (watermark) are not.
   Copy-Item (Join-Path $root 'third_party\dlss\bin\rel\nvngx_dlss.dll') $folder
+  Copy-Item (Join-Path $root 'third_party\dlss\bin\rel\nvngx_dlssd.dll') $folder
   Copy-Text (Join-Path $package 'README-DLSS.txt') (Join-Path $folder 'README.txt')
   Copy-Licenses (Join-Path $folder 'licenses') ($common + @{
     'NVIDIA-RTX-SDKs-LICENSE.txt' = 'third_party\dlss\LICENSE.txt'
