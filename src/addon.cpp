@@ -465,6 +465,9 @@ static_assert(sizeof(PtConstants) == 40 * 4);
 // G-buffer (_gbufferc, _gbuffera).
 std::atomic<uint64_t> g_main_rt_pipeline{0}, g_main_hit_va{0}, g_main_hit_size{0}, g_main_hit_stride{0},
     g_main_rt_frame{0};
+// The view and sampler heaps bound for that dispatch: Unreal gives every shader table a pair of its own, and the hit
+// group records' descriptor tables index them (bound any others, a tiling texture reads with a clamping sampler).
+std::atomic<ID3D12DescriptorHeap*> g_main_heaps[2] = {};
 void* g_ptd_pipeline = nullptr;   // ours (an ID3D12StateObject)
 uint64_t g_ptd_from = 0;          // the game's pipeline it was built from
 void* g_ptd_global_rs = nullptr;  // the game's global root signature
@@ -1021,6 +1024,8 @@ std::string DevDumpShaderTable(device* dev, const char* kind, resource res, uint
   return {};
 }
 
+void BoundComputeHeaps(command_list* cmd, ID3D12DescriptorHeap* heaps[2]);  // below
+
 // Development: the game's ray dispatches and acceleration structure builds, counted per frame and traced (with the
 // shader tables: path tracing, stage 0).
 bool OnDispatchRays(command_list* cmd, resource raygen, uint64_t raygen_offset, uint64_t raygen_size, resource miss,
@@ -1046,6 +1051,10 @@ bool OnDispatchRays(command_list* cmd, resource raygen, uint64_t raygen_offset, 
       g_main_hit_va = (hit != 0 ? reinterpret_cast<ID3D12Resource*>(hit.handle)->GetGPUVirtualAddress() : 0) + hit_offset;
       g_main_hit_size = hit_size;
       g_main_hit_stride = hit_stride;
+      ID3D12DescriptorHeap* heaps[2];
+      BoundComputeHeaps(cmd, heaps);
+      g_main_heaps[0] = heaps[0];
+      g_main_heaps[1] = heaps[1];
       g_main_rt_frame = frame;
     }
     std::string tables;
@@ -2927,10 +2936,7 @@ bool RunPrimaryRays(command_list* cmd, resource depth, format depth_format, uint
 // Path tracing, stage 1: pt_debug.hlsl into g_ptd_out for this frame, through the game's main material hit group table
 // (in the TAA's command list, before DLSS; the game's compute state is the caller's to put back). False, with the
 // reason, when this frame had no acceleration structure or material dispatch, or our pipeline cannot be built.
-ID3D12DescriptorHeap* HeapOf(device* dev, descriptor_table table);                // below
-void RestoreState(command_list* cmd_list, const CmdData& data, bool graphics_first);  // below
-
-bool RunDebugRays(command_list* cmd, CmdData& data, const TaaConstants& c, uint32_t in_width, uint32_t in_height,
+bool RunDebugRays(command_list* cmd, const TaaConstants& c, uint32_t in_width, uint32_t in_height,
                   uint32_t render_width, uint32_t render_height, std::string* why) {
   device* const dev = cmd->get_device();
   const uint64_t frame = g_frame.load();
@@ -3015,25 +3021,20 @@ bool RunDebugRays(command_list* cmd, CmdData& data, const TaaConstants& c, uint3
   std::memcpy(mapped, &k, sizeof(k));
   dev->unmap_buffer_region(g_ptd_cb);
 
-  // The material hit shaders' local descriptor tables index the game's view heap (and their samplers its sampler
-  // heap), so the rays run with the game's heaps bound: our own descriptors go in the block rt_capture reserved at the
-  // end of the game's view heap. The game's state first, which binds its heaps.
-  RestoreState(cmd, data, false);
-  const auto* const state = cmd->get_private_data<state_tracking>();
-  const Tables* const compute = state != nullptr ? ComputeTables(*state) : nullptr;
-  ID3D12DescriptorHeap* view_heap = nullptr;
-  if (compute != nullptr)
-    for (const descriptor_table table : compute->second)
-      if (ID3D12DescriptorHeap* const h = table != 0 ? HeapOf(dev, table) : nullptr;
-          h != nullptr && h->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-        view_heap = h;
-        break;
-      }
+  // The material hit shaders' local descriptor tables index the heaps the game's dispatch had bound (its shader table's
+  // own pair), so the rays run with those bound: our own descriptors go in the block rt_capture reserved at the end of
+  // that view heap. The caller puts the TAA's heaps back.
+  ID3D12DescriptorHeap* const view_heap = g_main_heaps[0].load();
+  ID3D12DescriptorHeap* const sampler_heap = g_main_heaps[1].load();
+  if (view_heap == nullptr || sampler_heap == nullptr) {
+    *why = view_heap == nullptr ? "the game's dispatch had no view heap bound" : "the game's dispatch had no sampler heap bound";
+    return false;
+  }
   uint32_t first_ours = 0;
   for (const p3rdlss::rtcapture::GrownHeap& g : p3rdlss::rtcapture::GrownHeaps())
     if (g.heap == view_heap && g.reserved >= 32) first_ours = g.game_count;
-  if (view_heap == nullptr || first_ours == 0) {
-    *why = view_heap == nullptr ? "the game's view heap is not bound" : "no block of ours in the game's view heap";
+  if (first_ours == 0) {
+    *why = "no block of ours in the view heap of the game's dispatch";
     return false;
   }
   auto* const native_device = reinterpret_cast<ID3D12Device*>(dev->get_native());
@@ -3062,9 +3063,11 @@ bool RunDebugRays(command_list* cmd, CmdData& data, const TaaConstants& c, uint3
   const resource_usage readable[2] = {resource_usage::shader_resource, resource_usage::shader_resource};
   const resource_usage writable[2] = {resource_usage::unordered_access, resource_usage::unordered_access};
   cmd->barrier(2, g_ptd_out, readable, writable);
-  // All natively, the game's heaps staying bound: our pipeline, the game's global root signature with [0] our SRV
+  // All natively: the heaps of the game's dispatch, our pipeline, the game's global root signature with [0] our SRV
   // table, [2] our UAV table, [3] our constants (b0); the game's hit group table at its bare GPU address.
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList4*>(cmd->get_native());
+  ID3D12DescriptorHeap* const heaps[2] = {view_heap, sampler_heap};
+  native->SetDescriptorHeaps(2, heaps);
   native->SetPipelineState1(static_cast<ID3D12StateObject*>(g_ptd_pipeline));
   native->SetComputeRootSignature(static_cast<ID3D12RootSignature*>(g_ptd_global_rs));
   native->SetComputeRootDescriptorTable(0, gpu);
@@ -3082,13 +3085,14 @@ bool RunDebugRays(command_list* cmd, CmdData& data, const TaaConstants& c, uint3
   desc.Depth = 1;
   native->DispatchRays(&desc);
   cmd->barrier(2, g_ptd_out, writable, readable);
-  char text[256];
+  char text[320];
   std::snprintf(text, sizeof(text),
                 "Development: debug rays, frame %llu: through the game's hit groups (table %llx, %llu bytes, stride "
-                "%llu), top level %llx.",
+                "%llu), top level %llx, its heaps %p (ours from %u) and %p.",
                 static_cast<unsigned long long>(frame), static_cast<unsigned long long>(g_main_hit_va.load()),
                 static_cast<unsigned long long>(g_main_hit_size.load()),
-                static_cast<unsigned long long>(g_main_hit_stride.load()), static_cast<unsigned long long>(tlas));
+                static_cast<unsigned long long>(g_main_hit_stride.load()), static_cast<unsigned long long>(tlas),
+                static_cast<void*>(view_heap), first_ours, static_cast<void*>(sampler_heap));
   Log(reshade::log::level::info, text);
   return true;
 }
@@ -3133,6 +3137,20 @@ ID3D12DescriptorHeap* HeapOf(device* dev, descriptor_table table) {
   descriptor_heap heap = {0};
   dev->get_descriptor_heap_offset(table, 0, 0, &heap, nullptr);
   return reinterpret_cast<ID3D12DescriptorHeap*>(heap.handle);
+}
+
+// The view and sampler heaps of the compute descriptor tables bound in `cmd`: the heaps its dispatches run with.
+void BoundComputeHeaps(command_list* cmd, ID3D12DescriptorHeap* heaps[2]) {
+  heaps[0] = heaps[1] = nullptr;
+  const auto* const state = cmd->get_private_data<state_tracking>();
+  const Tables* const compute = state != nullptr ? ComputeTables(*state) : nullptr;
+  if (compute == nullptr) return;
+  for (const descriptor_table table : compute->second) {
+    ID3D12DescriptorHeap* const h = table != 0 ? HeapOf(cmd->get_device(), table) : nullptr;
+    if (h == nullptr) continue;
+    const int slot = h->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0;
+    if (heaps[slot] == nullptr) heaps[slot] = h;
+  }
 }
 
 // NGX and the motion vector pass bind descriptor heaps, a compute root signature, root arguments and a pipeline state
@@ -3440,7 +3458,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
   // Stage 1 (development): on request, rays through the game's own material hit groups, dumped beside the G-buffer.
   if (g_config.dev_dumps && g_ptd_requests.load() > 0) {
     std::string pt_why;
-    if (RunDebugRays(cmd_list, data, c, in_width, in_height, render_width, render_height, &pt_why)) {
+    if (RunDebugRays(cmd_list, c, in_width, in_height, render_width, render_height, &pt_why)) {
       const uint64_t dump_frame = g_frame.load();
       DevTextureCopy(cmd_list, g_ptd_out[0], resource_usage::shader_resource, dump_frame, "ptbase");
       DevTextureCopy(cmd_list, g_ptd_out[1], resource_usage::shader_resource, dump_frame, "ptnormal");
