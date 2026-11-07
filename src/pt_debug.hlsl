@@ -11,8 +11,11 @@
 // their DXIL): HitT the hit distance; PackedRayCone half width | half spread << 16 (in: the ray's cone, 0 for none);
 // MipBias; RadianceAndNormal: half radiance r, g | b, normal x | normal y, z; BaseColorAndOpacity: half r, g | b,
 // opacity; MetallicAndSpecularAndRoughness: metallic * 255 (bits 0-7), specular * 255 (8-15), half roughness (16-31);
-// IorAndShadingModelIDAndBlendingModeAndFlags: half ior, shading model (bits 16-19), blending mode and flags above;
-// bit 24 in it on input asks for the hit distance alone (Unreal's minimal payload), so it stays 0 here.
+// IorAndShadingModelIDAndBlendingModeAndFlags: half ior, shading model (bits 16-19), blending mode and flags above.
+// Its input flags: bit 24 asks for the hit distance alone (Unreal's minimal payload, 0 here); bit 25 adds the sky
+// light to the radiance; bit 26 has the translucent materials' any-hit shaders ignore the hit (set here: the G-buffer
+// holds opaque surfaces only); without bit 27 those shaders multiply RadianceAndNormal, read as a float3 throughput, by
+// the surface's transmission and let the ray through while any is left (Unreal's shadows through glass).
 struct FPackedMaterialClosestHitPayload {
   float HitT;
   uint PackedRayCone;
@@ -52,6 +55,7 @@ void PtDebugRayGen() {
   ray.TMin = 0.0;
   ray.TMax = 1.0e7;
   FPackedMaterialClosestHitPayload payload = (FPackedMaterialClosestHitPayload)0;
+  payload.IorAndShadingModelIDAndBlendingModeAndFlags = 1u << 26;  // ignore translucent materials
   TraceRay(Scene, RAY_FLAG_NONE, 1, 0, 2, 0, ray, payload);
   if (payload.HitT <= 0.0) {
     BaseColorOut[id] = float4(0.0, 0.0, 0.0, 0.0);

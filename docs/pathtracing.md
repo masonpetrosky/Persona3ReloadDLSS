@@ -78,6 +78,36 @@ Stage 0 decides.
   fountain's water, shop window glass). The camera: View's WorldToClip at offset 64 has exactly TranslatedWorldToClip's
   first rows, and its fourth gives the camera (residual 1e-14).
 
+## Stage 1 findings (2026-11-07, Paulownia Mall)
+
+- The game grows its main material pipeline with `ID3D12Device7::AddToStateObject` (hooked now). Ours is that
+  pipeline's whole recipe (238 collections, 244 sub-objects by the mall) plus `pt_debug.hlsl`, created natively, with
+  the game's global root signature; the rays use the frame's largest hit group table (the material dispatch) at its
+  GPU address.
+- The payload's packing, from the material shaders' DXIL: `HitT`; `PackedRayCone` half width | half spread << 16;
+  `MipBias`; `RadianceAndNormal` half radiance r, g | b, normal x | normal y, z; `BaseColorAndOpacity` half r, g | b,
+  opacity; `MetallicAndSpecularAndRoughness` metallic * 255 (bits 0-7), specular * 255 (8-15), half roughness
+  (16-31); `IorAndShadingModelIDAndBlendingModeAndFlags` half ior, shading model in bits 16-19, flags from bit 24. Input
+  flags: 24 the hit distance alone (minimal payload), 25 add the sky light to the radiance, 26 translucent materials'
+  any-hit shaders ignore the hit, 27 they accept it as it is. Without 26 and 27 those any-hit shaders multiply
+  `RadianceAndNormal`, read as a float3 throughput, by the surface's transmission and let the ray through while any
+  is left: Unreal's shadows through glass, usable as is for our shadow rays.
+- Descriptor heaps: the game has one 500,000-descriptor view heap for its rendering, and Unreal gives every ray
+  tracing shader table a view heap of 250,000 and a sampler heap of its own (nine view heaps by the mall). A table's
+  records index that pair, so our rays run with exactly the pair the game's dispatch had bound. Its view heap shows in
+  the dispatch's descriptor tables; its sampler heap in none (the ray generation shader binds no samplers), and
+  ReShade raises no event for `SetDescriptorHeaps`, so `rt_capture` hooks it in the runtime's command list vtable.
+  Our own descriptors (the scene, our outputs) sit in 1024 descriptors `rt_capture` adds at the end of every
+  shader-visible view heap of 4096 or more when the game creates it (Unreal allocates from the count it asked for).
+- The runs: with ReShade's heaps bound, every base color 0 and every normal NaN. With the TAA's heaps (the game's
+  main pair), the materials came back but tiling textures read through clamping samplers: streaked floors, a flat
+  dome (median base color difference 0.0325). With the dispatch's own pair (frame 7775), passed: median base color
+  difference 0.0023 (84.6% of pixels under 0.02; 95.5% of 16x16 blocks), median normal angle 0.07 degrees, mean base
+  color within 1%. What is left: shop window glass hit instead of the shops behind it (fixed by input flag 26
+  since); distant passers-by standing in the T-pose in the game's ray tracing scene (likely the skin cache's memory
+  limit; it matters for bounces and shadows later); texture aliasing at a distance, since the game's hit shaders
+  sample the full-resolution mip (no ray cone level of detail); silhouettes a pixel off.
+
 ## Rendering, once the crux is solved
 
 - Primary visibility from the G-buffer (no primary rays).
@@ -103,7 +133,8 @@ Stage 0 decides.
 1. First, the game's materials at secondary hits: `AddToStateObject` recorded too; our own pipeline from the game's
    material collections plus our ray generation and miss shaders; the payload's packing decoded from the material
    shaders; a debug view of the base color the game's hit shaders return for a primary ray. Check: it matches the
-   G-buffer's base color on opaque surfaces. Then direct light from all lights with ray-traced shadows, then with
+   G-buffer's base color on opaque surfaces (passed 2026-11-07, see the findings above). Then the light buffer (0c),
+   then direct light from all lights with ray-traced shadows, then with
    ReSTIR DI. Check: a debug view of it against the
    game's own lighting on static surfaces (similar brightness where both shadow alike), shown to the user.
 2. One bounce with ReSTIR GI. Check: added light within 10% of the brute-force reference of 2026-11-07
