@@ -671,26 +671,126 @@ FILE* DevOpen(const fs::path& path, const wchar_t* mode) {
 
 std::unordered_map<uint64_t, std::string> g_dev_pipeline_shaders;  // pipeline -> "ps_<digest>" / "cs_<digest>"
 
+// The file name prefix of a shader stage's dumps; ray tracing stages too (path tracing, docs/pathtracing.md).
+const char* DevStageTag(pipeline_subobject_type type) {
+  switch (type) {
+    case pipeline_subobject_type::pixel_shader: return "ps";
+    case pipeline_subobject_type::compute_shader: return "cs";
+    case pipeline_subobject_type::raygen_shader: return "rg";
+    case pipeline_subobject_type::any_hit_shader: return "ah";
+    case pipeline_subobject_type::closest_hit_shader: return "ch";
+    case pipeline_subobject_type::miss_shader: return "ms";
+    case pipeline_subobject_type::intersection_shader: return "is";
+    case pipeline_subobject_type::callable_shader: return "cl";
+    default: return nullptr;
+  }
+}
+
+// Writes each shader of a new pipeline to dev\shaders once (by digest; a ray tracing library holds several entry
+// points), and notes the pipeline's shaders for the pass trace: "ps_<digest>" or, for ray tracing stages,
+// "rg_<digest>:<entry point>".
 void DevDumpShaders(uint32_t count, const pipeline_subobject* subobjects, pipeline p) {
   for (uint32_t i = 0; i < count; ++i) {
-    const char* const stage = subobjects[i].type == pipeline_subobject_type::pixel_shader     ? "ps"
-                              : subobjects[i].type == pipeline_subobject_type::compute_shader ? "cs"
-                                                                                              : nullptr;
+    const char* const stage = DevStageTag(subobjects[i].type);
     if (stage == nullptr || subobjects[i].data == nullptr) continue;
-    const auto* const desc = static_cast<const shader_desc*>(subobjects[i].data);
-    Digest digest = {};
-    if (!DxilDigest(desc, &digest)) continue;
-    const std::string name = std::string(stage) + "_" + Hex(digest) + ".dxil";
-    {
-      std::lock_guard lock(g_dev_mutex);
-      std::string& shaders = g_dev_pipeline_shaders[p.handle];
-      shaders += (shaders.empty() ? "" : ",") + name.substr(0, name.size() - 5);
-      if (!g_dev_shaders.insert(name).second) continue;
+    const bool ray_tracing = std::strcmp(stage, "ps") != 0 && std::strcmp(stage, "cs") != 0;
+    for (uint32_t k = 0; k < (std::max)(subobjects[i].count, 1u); ++k) {
+      const auto* const desc = static_cast<const shader_desc*>(subobjects[i].data) + k;
+      Digest digest = {};
+      if (!DxilDigest(desc, &digest)) continue;
+      const std::string name = std::string(stage) + "_" + Hex(digest) + ".dxil";
+      {
+        std::lock_guard lock(g_dev_mutex);
+        std::string& shaders = g_dev_pipeline_shaders[p.handle];
+        if (!ray_tracing || shaders.size() < 2048) {  // a material pipeline can hold thousands of hit shaders
+          shaders += (shaders.empty() ? "" : ",") + name.substr(0, name.size() - 5);
+          if (ray_tracing && desc->entry_point != nullptr) shaders += std::string(":") + desc->entry_point;
+        }
+        if (!g_dev_shaders.insert(name).second) continue;
+      }
+      if (FILE* const f = DevOpen(g_dev_dir / L"shaders" / name, L"wb")) {
+        std::fwrite(desc->code, 1, desc->code_size, f);
+        std::fclose(f);
+      }
     }
-    if (FILE* const f = DevOpen(g_dev_dir / L"shaders" / name, L"wb")) {
-      std::fwrite(desc->code, 1, desc->code_size, f);
-      std::fclose(f);
+  }
+}
+
+// Development (path tracing, stage 0): describes each new ray tracing pipeline in dev\rt_pipelines.txt: its global
+// layout, every shader with its digest and entry point, the shader groups, the payload, attribute and recursion
+// limits and the libraries it adds.
+void DevDescribeRtPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* subobjects,
+                           pipeline p) {
+  bool ray_tracing = false;
+  for (uint32_t i = 0; i < count; ++i)
+    ray_tracing = ray_tracing || subobjects[i].type == pipeline_subobject_type::shader_groups ||
+                  subobjects[i].type == pipeline_subobject_type::raygen_shader ||
+                  subobjects[i].type == pipeline_subobject_type::closest_hit_shader ||
+                  subobjects[i].type == pipeline_subobject_type::libraries;
+  if (!ray_tracing) return;
+  std::string text;
+  char line[256];
+  std::snprintf(line, sizeof(line), "pipeline %llx layout %llx frame %llu\n", static_cast<unsigned long long>(p.handle),
+                static_cast<unsigned long long>(layout.handle), static_cast<unsigned long long>(g_frame.load()));
+  text += line;
+  if (const auto* const descriptors = dev->get_private_data<p3rdlss::Descriptors>(); descriptors && layout != 0)
+    text += "  layout: " + descriptors->Describe(layout) + "\n";
+  for (uint32_t i = 0; i < count; ++i) {
+    const pipeline_subobject& s = subobjects[i];
+    if (const char* const stage = DevStageTag(s.type); stage != nullptr && s.data != nullptr) {
+      for (uint32_t k = 0; k < (std::max)(s.count, 1u); ++k) {
+        const auto* const desc = static_cast<const shader_desc*>(s.data) + k;
+        Digest digest = {};
+        const bool hashed = DxilDigest(desc, &digest);
+        std::snprintf(line, sizeof(line), "  %s[%u] %s %s (%zu bytes)\n", stage, k, hashed ? Hex(digest).c_str() : "?",
+                      desc->entry_point != nullptr ? desc->entry_point : "-", desc->code_size);
+        text += line;
+      }
+    } else if (s.type == pipeline_subobject_type::shader_groups && s.data != nullptr) {
+      const auto* const groups = static_cast<const shader_group*>(s.data);
+      for (uint32_t k = 0; k < s.count; ++k) {
+        const shader_group& g = groups[k];
+        if (g.type == shader_group_type::hit_group_triangles || g.type == shader_group_type::hit_group_aabbs)
+          std::snprintf(line, sizeof(line), "  group[%u] hit%s ch %d ah %d is %d\n", k,
+                        g.type == shader_group_type::hit_group_aabbs ? " (aabbs)" : "",
+                        static_cast<int>(g.hit_group.closest_hit_shader_index),
+                        static_cast<int>(g.hit_group.any_hit_shader_index),
+                        static_cast<int>(g.hit_group.intersection_shader_index));
+        else
+          std::snprintf(line, sizeof(line), "  group[%u] %s %d\n", k,
+                        g.type == shader_group_type::raygen ? "raygen"
+                        : g.type == shader_group_type::miss ? "miss"
+                                                            : "callable",
+                        static_cast<int>(g.raygen.shader_index));
+        text += line;
+      }
+    } else if ((s.type == pipeline_subobject_type::max_payload_size ||
+                s.type == pipeline_subobject_type::max_attribute_size ||
+                s.type == pipeline_subobject_type::max_recursion_depth) &&
+               s.data != nullptr) {
+      std::snprintf(line, sizeof(line), "  %s %u\n",
+                    s.type == pipeline_subobject_type::max_payload_size     ? "max payload size"
+                    : s.type == pipeline_subobject_type::max_attribute_size ? "max attribute size"
+                                                                            : "max recursion depth",
+                    *static_cast<const uint32_t*>(s.data));
+      text += line;
+    } else if (s.type == pipeline_subobject_type::libraries && s.data != nullptr) {
+      text += "  libraries:";
+      for (uint32_t k = 0; k < s.count; ++k) {
+        std::snprintf(line, sizeof(line), " %llx",
+                      static_cast<unsigned long long>(static_cast<const pipeline*>(s.data)[k].handle));
+        text += line;
+      }
+      text += "\n";
+    } else if (s.type == pipeline_subobject_type::flags && s.data != nullptr) {
+      std::snprintf(line, sizeof(line), "  flags 0x%x\n", static_cast<uint32_t>(*static_cast<const pipeline_flags*>(s.data)));
+      text += line;
     }
+  }
+  std::lock_guard lock(g_dev_mutex);
+  if (FILE* const f = DevOpen(g_dev_dir / L"rt_pipelines.txt", L"ab")) {
+    std::fwrite(text.data(), 1, text.size(), f);
+    std::fclose(f);
   }
 }
 
@@ -752,8 +852,8 @@ std::atomic<uint64_t> g_trace_seq{0};
 std::mutex g_trace_mutex;
 std::vector<std::pair<uint64_t, std::string>> g_trace_lines;
 
-// `kind`: "draw" (graphics), or "dispatch", "rays", "build_as" (compute root signature).
-void DevTrace(command_list* cmd, const char* kind, uint32_t a, uint32_t b, uint32_t c) {
+// `kind`: "draw" (graphics), or "dispatch", "rays", "build_as" (compute root signature). `extra` follows the counts.
+void DevTrace(command_list* cmd, const char* kind, uint32_t a, uint32_t b, uint32_t c, const std::string& extra = {}) {
   const bool dispatch = std::strcmp(kind, "draw") != 0;
   if (g_trace_frame.load(std::memory_order_relaxed) != g_frame.load(std::memory_order_relaxed)) return;
   device* const dev = cmd->get_device();
@@ -765,6 +865,7 @@ void DevTrace(command_list* cmd, const char* kind, uint32_t a, uint32_t b, uint3
   std::snprintf(head, sizeof(head), "%llu t%lu %s %u %u %u", static_cast<unsigned long long>(seq), GetCurrentThreadId(),
                 kind, a, b, c);
   std::string line = head;
+  line += extra;
   {
     std::lock_guard lock(g_dev_mutex);
     const auto it = g_dev_pipeline_shaders.find(data->current.handle);
@@ -822,9 +923,30 @@ bool OnDevDrawIndexed(command_list* cmd, uint32_t indices, uint32_t instances, u
   return false;
 }
 
-// Development: the game's ray dispatches and acceleration structure builds, counted per frame and traced.
-bool OnDispatchRays(command_list* cmd, resource, uint64_t, uint64_t, resource, uint64_t, uint64_t, uint64_t, resource,
-                    uint64_t, uint64_t, uint64_t, resource, uint64_t, uint64_t, uint64_t, uint32_t width,
+// Development (path tracing, stage 0): a shader table's bytes to dev\sbt_<frame>_<n>_<kind>.bin when the game keeps it
+// in an upload heap (at most 8 MB); otherwise the trace line says where it lives.
+std::string DevDumpShaderTable(device* dev, const char* kind, resource res, uint64_t offset, uint64_t size,
+                               uint32_t n) {
+  if (res == 0 || size == 0) return {};
+  const resource_desc desc = dev->get_resource_desc(res);
+  if (desc.heap != memory_heap::upload) return std::string(" ") + kind + " not in an upload heap";
+  std::vector<uint8_t> bytes(static_cast<size_t>((std::min)(size, uint64_t{8} << 20)));
+  if (!ReadBuffer(dev, buffer_range{res, offset, bytes.size()}, 0, static_cast<uint32_t>(bytes.size()), bytes.data()))
+    return std::string(" ") + kind + " unreadable";
+  char name[64];
+  std::snprintf(name, sizeof(name), "sbt_%06llu_%02u_%s.bin", static_cast<unsigned long long>(g_frame.load()), n, kind);
+  if (FILE* const f = DevOpen(g_dev_dir / name, L"wb")) {
+    std::fwrite(bytes.data(), 1, bytes.size(), f);
+    std::fclose(f);
+  }
+  return {};
+}
+
+// Development: the game's ray dispatches and acceleration structure builds, counted per frame and traced (with the
+// shader tables: path tracing, stage 0).
+bool OnDispatchRays(command_list* cmd, resource raygen, uint64_t raygen_offset, uint64_t raygen_size, resource miss,
+                    uint64_t miss_offset, uint64_t miss_size, uint64_t miss_stride, resource hit, uint64_t hit_offset,
+                    uint64_t hit_size, uint64_t hit_stride, resource, uint64_t, uint64_t, uint64_t, uint32_t width,
                     uint32_t height, uint32_t depth) {
   ++g_rt_rays_now;
   g_rt_ray_width = width;
@@ -835,15 +957,83 @@ bool OnDispatchRays(command_list* cmd, resource, uint64_t, uint64_t, resource, u
                   width, height, depth, static_cast<unsigned long long>(g_frame.load()));
     Log(reshade::log::level::info, text);
   }
-  if (g_config.dev_dumps) DevTrace(cmd, "rays", width, height, depth);
+  if (g_config.dev_dumps) {
+    std::string tables;
+    if (g_trace_frame.load(std::memory_order_relaxed) == g_frame.load(std::memory_order_relaxed)) {
+      static std::atomic<uint32_t> dumps{0};
+      static std::atomic<uint64_t> dumps_frame{0};
+      if (dumps_frame.exchange(g_frame.load()) != g_frame.load()) dumps = 0;
+      const uint32_t n = dumps++;
+      char text[320];
+      std::snprintf(text, sizeof(text), " rg=%llx+%llu/%llu ms=%llx+%llu/%llu:%llu hg=%llx+%llu/%llu:%llu sbt=%02u",
+                    static_cast<unsigned long long>(raygen.handle), static_cast<unsigned long long>(raygen_offset),
+                    static_cast<unsigned long long>(raygen_size), static_cast<unsigned long long>(miss.handle),
+                    static_cast<unsigned long long>(miss_offset), static_cast<unsigned long long>(miss_size),
+                    static_cast<unsigned long long>(miss_stride), static_cast<unsigned long long>(hit.handle),
+                    static_cast<unsigned long long>(hit_offset), static_cast<unsigned long long>(hit_size),
+                    static_cast<unsigned long long>(hit_stride), n);
+      tables = text;
+      device* const dev = cmd->get_device();
+      tables += DevDumpShaderTable(dev, "rg", raygen, raygen_offset, raygen_size, n);
+      tables += DevDumpShaderTable(dev, "ms", miss, miss_offset, miss_size, n);
+      tables += DevDumpShaderTable(dev, "hg", hit, hit_offset, hit_size, n);
+    }
+    DevTrace(cmd, "rays", width, height, depth, tables);
+  }
   return false;
 }
 bool OnBuildAccelerationStructure(command_list* cmd, acceleration_structure_type type, acceleration_structure_build_flags,
-                                  uint32_t input_count, const acceleration_structure_build_input*, resource, uint64_t,
-                                  resource_view, resource_view, acceleration_structure_build_mode mode) {
+                                  uint32_t input_count, const acceleration_structure_build_input* inputs, resource,
+                                  uint64_t, resource_view, resource_view dest, acceleration_structure_build_mode mode) {
   ++g_rt_builds_now;
   if (type == acceleration_structure_type::top_level) ++g_rt_top_now;
-  if (g_config.dev_dumps) DevTrace(cmd, "build_as", static_cast<uint32_t>(type), input_count, static_cast<uint32_t>(mode));
+  if (g_config.dev_dumps) {
+    std::string extra;
+    if (g_trace_frame.load(std::memory_order_relaxed) == g_frame.load(std::memory_order_relaxed) && inputs != nullptr &&
+        input_count != 0) {
+      // Path tracing, stage 0: where the structure goes and what it is built from; the top level's instances to
+      // dev\tlas_<frame>.bin when readable (D3D12_RAYTRACING_INSTANCE_DESC, 64 bytes each).
+      device* const dev = cmd->get_device();
+      const resource dest_res = dest != 0 ? dev->get_resource_from_view(dest) : resource{0};
+      char text[320];
+      const acceleration_structure_build_input& in = inputs[0];
+      if (in.type == acceleration_structure_build_input_type::instances) {
+        std::snprintf(text, sizeof(text), " dest=%llx view=%llx instances=%llx+%llu n=%u%s",
+                      static_cast<unsigned long long>(dest_res.handle), static_cast<unsigned long long>(dest.handle),
+                      static_cast<unsigned long long>(in.instances.buffer.handle),
+                      static_cast<unsigned long long>(in.instances.offset), in.instances.count,
+                      in.instances.array_of_pointers ? " (pointers)" : "");
+        extra = text;
+        if (in.instances.buffer != 0 && in.instances.count != 0 && !in.instances.array_of_pointers) {
+          std::vector<uint8_t> bytes(size_t{64} * in.instances.count);
+          if (dev->get_resource_desc(in.instances.buffer).heap == memory_heap::upload &&
+              ReadBuffer(dev, buffer_range{in.instances.buffer, in.instances.offset, bytes.size()}, 0,
+                         static_cast<uint32_t>(bytes.size()), bytes.data())) {
+            char name[48];
+            std::snprintf(name, sizeof(name), "tlas_%06llu.bin", static_cast<unsigned long long>(g_frame.load()));
+            if (FILE* const f = DevOpen(g_dev_dir / name, L"wb")) {
+              std::fwrite(bytes.data(), 1, bytes.size(), f);
+              std::fclose(f);
+            }
+          } else {
+            extra += " instances not readable";
+          }
+        }
+      } else if (in.type == acceleration_structure_build_input_type::triangles) {
+        std::snprintf(text, sizeof(text), " dest=%llx vb=%llx+%llu n=%u stride=%llu fmt=%d ib=%llx+%llu n=%u fmt=%d",
+                      static_cast<unsigned long long>(dest_res.handle),
+                      static_cast<unsigned long long>(in.triangles.vertex_buffer.handle),
+                      static_cast<unsigned long long>(in.triangles.vertex_offset), in.triangles.vertex_count,
+                      static_cast<unsigned long long>(in.triangles.vertex_stride),
+                      static_cast<int>(in.triangles.vertex_format),
+                      static_cast<unsigned long long>(in.triangles.index_buffer.handle),
+                      static_cast<unsigned long long>(in.triangles.index_offset), in.triangles.index_count,
+                      static_cast<int>(in.triangles.index_format));
+        extra = text;
+      }
+    }
+    DevTrace(cmd, "build_as", static_cast<uint32_t>(type), input_count, static_cast<uint32_t>(mode), extra);
+  }
   return false;
 }
 
@@ -1014,7 +1204,10 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
 
 void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* subobjects,
                     pipeline p) {
-  if (g_config.dev_dumps) DevDumpShaders(count, subobjects, p);
+  if (g_config.dev_dumps) {
+    DevDumpShaders(count, subobjects, p);
+    DevDescribeRtPipeline(dev, layout, count, subobjects, p);
+  }
   AocPipeline(dev, layout, count, subobjects, p);
   for (uint32_t i = 0; i < count; ++i) {
     if (subobjects[i].type != pipeline_subobject_type::compute_shader) continue;
