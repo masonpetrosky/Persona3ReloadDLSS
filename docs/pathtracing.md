@@ -166,6 +166,16 @@ Stage 0 decides.
    passed), then direct light from all lights with ray-traced shadows (brute force, done: the reference), then with
    ReSTIR DI. Check: a debug view of it against the
    game's own lighting on static surfaces (similar brightness where both shadow alike), shown to the user.
+   ReSTIR DI brief (next): per pixel, resampled importance sampling over 16 candidates from the game's list (picked
+   in proportion to an unshadowed estimate; points on rect lights and on spheres of source radius, so area lights are
+   integrated rather than treated as points), one shadow ray for the chosen sample, then temporal reuse (the previous
+   frame's reservoir through the game's motion vectors, history capped at 20) and spatial reuse (a few neighbours
+   within 30 pixels whose depth and normal agree), with weights that keep it unbiased; random numbers from a hash of
+   pixel and frame (independent per pixel, as Ray Reconstruction wants). The brute-force pass stays as the reference,
+   integrating area lights by stratified sampling. Checks: without reuse, the mean of 64 frames matches the reference
+   (median relative difference per 16x16 block under 2%); with reuse, a still camera's frame after 30 frames is
+   within 5% per block and its frame-to-frame noise at least 4 times lower than without reuse; its cost under 2 ms at
+   1920x1080 (GPU timestamps).
 2. One bounce with ReSTIR GI. Check: added light within 10% of the brute-force reference of 2026-11-07
    (`captures/shots/2026-11-07-gi-reference`).
 3. Composite and Ray Reconstruction. Check: in-game A/B with the user, frame time.
