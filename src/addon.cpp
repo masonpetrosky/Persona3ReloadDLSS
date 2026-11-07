@@ -465,9 +465,11 @@ static_assert(sizeof(PtConstants) == 40 * 4);
 // G-buffer (_gbufferc, _gbuffera).
 std::atomic<uint64_t> g_main_rt_pipeline{0}, g_main_hit_va{0}, g_main_hit_size{0}, g_main_hit_stride{0},
     g_main_rt_frame{0};
-// The view and sampler heaps bound for that dispatch: Unreal gives every shader table a pair of its own, and the hit
-// group records' descriptor tables index them (bound any others, a tiling texture reads with a clamping sampler).
+// The view and sampler heaps bound for that dispatch (rt_capture follows SetDescriptorHeaps): Unreal gives every shader
+// table a pair of its own, and the hit group records' descriptor tables index them (bound any others, a tiling
+// texture reads with a clamping sampler). Whether its descriptor tables index the same view heap (a cross-check).
 std::atomic<ID3D12DescriptorHeap*> g_main_heaps[2] = {};
+std::atomic<bool> g_main_heaps_agree{false};
 void* g_ptd_pipeline = nullptr;   // ours (an ID3D12StateObject)
 uint64_t g_ptd_from = 0;          // the game's pipeline it was built from
 void* g_ptd_global_rs = nullptr;  // the game's global root signature
@@ -1051,10 +1053,17 @@ bool OnDispatchRays(command_list* cmd, resource raygen, uint64_t raygen_offset, 
       g_main_hit_va = (hit != 0 ? reinterpret_cast<ID3D12Resource*>(hit.handle)->GetGPUVirtualAddress() : 0) + hit_offset;
       g_main_hit_size = hit_size;
       g_main_hit_stride = hit_stride;
-      ID3D12DescriptorHeap* heaps[2];
-      BoundComputeHeaps(cmd, heaps);
+      ID3D12DescriptorHeap* heaps[2] = {};
+      void* bound[2] = {};
+      if (p3rdlss::rtcapture::BoundHeaps(reinterpret_cast<void*>(cmd->get_native()), bound))
+        for (void* b : bound)
+          if (auto* const h = static_cast<ID3D12DescriptorHeap*>(b); h != nullptr)
+            heaps[h->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0] = h;
+      ID3D12DescriptorHeap* table_heaps[2];
+      BoundComputeHeaps(cmd, table_heaps);
       g_main_heaps[0] = heaps[0];
       g_main_heaps[1] = heaps[1];
+      g_main_heaps_agree = heaps[0] != nullptr && table_heaps[0] == heaps[0];
       g_main_rt_frame = frame;
     }
     std::string tables;
@@ -3088,11 +3097,12 @@ bool RunDebugRays(command_list* cmd, const TaaConstants& c, uint32_t in_width, u
   char text[320];
   std::snprintf(text, sizeof(text),
                 "Development: debug rays, frame %llu: through the game's hit groups (table %llx, %llu bytes, stride "
-                "%llu), top level %llx, its heaps %p (ours from %u) and %p.",
+                "%llu), top level %llx, its heaps %p (ours from %u; %s its tables index) and %p.",
                 static_cast<unsigned long long>(frame), static_cast<unsigned long long>(g_main_hit_va.load()),
                 static_cast<unsigned long long>(g_main_hit_size.load()),
                 static_cast<unsigned long long>(g_main_hit_stride.load()), static_cast<unsigned long long>(tlas),
-                static_cast<void*>(view_heap), first_ours, static_cast<void*>(sampler_heap));
+                static_cast<void*>(view_heap), first_ours, g_main_heaps_agree.load() ? "the one" : "NOT the one",
+                static_cast<void*>(sampler_heap));
   Log(reshade::log::level::info, text);
   return true;
 }

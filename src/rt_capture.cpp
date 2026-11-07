@@ -72,6 +72,17 @@ CreateDescriptorHeapFn g_original_heap = nullptr;
 void** g_slot_heap = nullptr;
 void* g_hook_heap = nullptr;
 std::vector<GrownHeap> g_heaps;
+
+// SetDescriptorHeaps (ID3D12GraphicsCommandList, the D3D12 runtime's vtable that every command list shares): the heaps
+// each command list bound last. Unreal binds a ray tracing shader table's own view and sampler heap right before its
+// DispatchRays, and the sampler heap shows in no descriptor table the add-on can see.
+using SetDescriptorHeapsFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, ID3D12DescriptorHeap* const*);
+SetDescriptorHeapsFn g_original_set_heaps = nullptr;
+void** g_slot_set_heaps = nullptr;
+void* g_hook_set_heaps = nullptr;
+std::mutex g_bound_mutex;
+std::unordered_map<void*, std::pair<void*, void*>> g_bound;  // by native command list: the heaps as given
+
 std::function<void(const std::string&)> g_write;
 uint64_t g_serial = 0;
 thread_local bool g_ours = false;  // our own CreateStateObject calls are not recorded
@@ -324,6 +335,16 @@ HRESULT STDMETHODCALLTYPE HookCreateDescriptorHeap(ID3D12Device* self, const D3D
   return hr;
 }
 
+void STDMETHODCALLTYPE HookSetDescriptorHeaps(ID3D12GraphicsCommandList* self, UINT count,
+                                              ID3D12DescriptorHeap* const* heaps) {
+  {
+    std::lock_guard lock(g_bound_mutex);
+    g_bound[self] = {count > 0 && heaps != nullptr ? heaps[0] : nullptr,
+                     count > 1 && heaps != nullptr ? heaps[1] : nullptr};
+  }
+  g_original_set_heaps(self, count, heaps);
+}
+
 bool Patch(void** slot, void* hook, void** original) {
   DWORD old = 0;
   if (!VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) return false;
@@ -573,6 +594,29 @@ bool Install(void* native_device, std::function<void(const std::string&)> write)
       g_slot_add = slot_add;
     }
   }
+  // SetDescriptorHeaps, found in the vtable of a command list of our own (the runtime's, which the game's share).
+  ID3D12CommandAllocator* allocator = nullptr;
+  ID3D12GraphicsCommandList* list = nullptr;
+  if (SUCCEEDED(device->lpVtbl->CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT, IID_ID3D12CommandAllocator,
+                                                       reinterpret_cast<void**>(&allocator))) &&
+      SUCCEEDED(device->lpVtbl->CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr,
+                                                  IID_ID3D12GraphicsCommandList, reinterpret_cast<void**>(&list)))) {
+    void** const vtable_list = *reinterpret_cast<void***>(list);
+    void** const slot_set = vtable_list + offsetof(ID3D12GraphicsCommandListVtbl, SetDescriptorHeaps) / sizeof(void*);
+    g_hook_set_heaps = reinterpret_cast<void*>(&HookSetDescriptorHeaps);
+    void* original_set = nullptr;
+    if (Patch(slot_set, g_hook_set_heaps, &original_set)) {
+      g_original_set_heaps = reinterpret_cast<SetDescriptorHeapsFn>(original_set);
+      g_slot_set_heaps = slot_set;
+    }
+  }
+  if (list != nullptr) {
+    list->lpVtbl->Close(list);
+    list->lpVtbl->Release(list);
+  }
+  if (allocator != nullptr) allocator->lpVtbl->Release(allocator);
+  if (g_write)
+    g_write(g_slot_set_heaps != nullptr ? "following SetDescriptorHeaps\n" : "could not hook SetDescriptorHeaps\n");
   return true;
 }
 
@@ -580,11 +624,23 @@ void Uninstall() {
   Unpatch(g_slot, g_hook, reinterpret_cast<void*>(g_original));
   Unpatch(g_slot_add, g_hook_add, reinterpret_cast<void*>(g_original_add));
   Unpatch(g_slot_heap, g_hook_heap, reinterpret_cast<void*>(g_original_heap));
+  Unpatch(g_slot_set_heaps, g_hook_set_heaps, reinterpret_cast<void*>(g_original_set_heaps));
   std::lock_guard lock(g_mutex);
   g_slot = nullptr;
   g_slot_add = nullptr;
   g_slot_heap = nullptr;
+  g_slot_set_heaps = nullptr;
   g_write = nullptr;
+}
+
+bool BoundHeaps(void* native_command_list, void* heaps[2]) {
+  heaps[0] = heaps[1] = nullptr;
+  std::lock_guard lock(g_bound_mutex);
+  const auto it = g_bound.find(native_command_list);
+  if (it == g_bound.end()) return false;
+  heaps[0] = it->second.first;
+  heaps[1] = it->second.second;
+  return true;
 }
 
 std::vector<GrownHeap> GrownHeaps() {

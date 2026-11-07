@@ -22,6 +22,11 @@ struct GrownHeap {
 };
 // The game's grown heaps so far (Install also hooks CreateDescriptorHeap).
 std::vector<GrownHeap> GrownHeaps();
+// The descriptor heaps (ID3D12DescriptorHeap*, in the order given, null when fewer) that `native_command_list` (an
+// ID3D12GraphicsCommandList, the original under ReShade's) bound last with SetDescriptorHeaps; false when it bound none
+// since Install (which also hooks SetDescriptorHeaps). Unreal binds a ray tracing shader table's own pair before each
+// DispatchRays; its sampler heap shows in no descriptor table.
+bool BoundHeaps(void* native_command_list, void* heaps[2]);
 
 // Hooks CreateStateObject in the vtable of `native_device` (an ID3D12Device, the original under ReShade's), so every
 // state object created from then on is recorded. `write` receives a text description of each (may be empty).
