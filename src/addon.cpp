@@ -338,6 +338,16 @@ EngineVariable<int32_t> g_denoisers[kDenoiserCount];
 std::atomic<int> g_denoiser_modes[kDenoiserCount] = {-1, -1, -1, -1, -1};
 EngineVariable<float> g_gi_percent;  // r.RayTracing.GlobalIllumination.ScreenPercentage
 std::atomic<float> g_gi_percent_mode{-1.0f};
+// Development: the ray traced GI's quality (dev\rt.txt gibounces= gispp= gisky= gilights=, -1 the game's), for a
+// near-reference render (brute force, several bounces, many samples) to measure how much bounce light the final
+// gather leaves out.
+constexpr int kGiQualityCount = 4;
+constexpr const wchar_t* kGiQualityVariables[kGiQualityCount] = {
+    L"r.RayTracing.GlobalIllumination.MaxBounces", L"r.RayTracing.GlobalIllumination.SamplesPerPixel",
+    L"r.RayTracing.GlobalIllumination.EvalSkyLight", L"r.RayTracing.GlobalIllumination.MaxLightCount"};
+constexpr const char* kGiQualityKeys[kGiQualityCount] = {"gibounces", "gispp", "gisky", "gilights"};
+EngineVariable<int32_t> g_gi_quality[kGiQualityCount];
+std::atomic<int> g_gi_quality_modes[kGiQualityCount] = {-1, -1, -1, -1};
 // The RayReconstruction setting (the ini's, then the overlay's), as dev\rt.txt rr= overrides it until "game".
 std::atomic<bool> g_rr_from_ini{false};
 // While Ray Reconstruction runs, the first kRrDenoisers of Unreal's denoisers above (reflections, AO, shadows) are off
@@ -891,6 +901,7 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
         g_aofix_on = true;
         g_gi_characters = 1.0f;
         for (auto& mode : g_denoiser_modes) mode = -1;
+        for (auto& mode : g_gi_quality_modes) mode = -1;
         g_gi_percent_mode = -1.0f;
         g_config.ray_reconstruction = g_rr_from_ini.load();
       }
@@ -911,6 +922,11 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
       }
       if (const char* const at = std::strstr(text, "gipct="))
         g_gi_percent_mode = std::clamp(static_cast<float>(std::atof(at + 6)), -1.0f, 100.0f);
+      for (int i = 0; i < kGiQualityCount; ++i) {  // the GI's quality, -1 the game's
+        const std::string key = std::string(kGiQualityKeys[i]) + "=";
+        if (const char* const at = std::strstr(text, key.c_str()))
+          g_gi_quality_modes[i] = std::clamp(std::atoi(at + key.size()), -1, 1024);
+      }
       if (const char* const at = std::strstr(text, "aoc=")) g_aoc_on = std::atoi(at + 4) != 0;
       if (const char* const at = std::strstr(text, "aoskip="))
         g_aoc_skip = static_cast<uint32_t>(std::strtoul(at + 7, nullptr, 0)) & 0xFFFEu;
@@ -3068,6 +3084,23 @@ void StartNvidia(ID3D12Device* device) {
       found += ", GI screen percentage not found";
     }
     Log(reshade::log::level::info, "Development: the game's denoisers: " + found + ".");
+    found.clear();
+    for (int i = 0; i < kGiQualityCount; ++i) {
+      int32_t* v = p3rdlss::FindIntConsoleVariable(kGiQualityVariables[i], &g_gi_quality[i].detail);
+      int copies = 2;
+      if (v == nullptr) {
+        std::string ref_detail;
+        v = p3rdlss::FindIntConsoleVariableRef(kGiQualityVariables[i], &ref_detail);
+        if (v != nullptr)
+          copies = 1, g_gi_quality[i].detail = ref_detail;
+        else
+          g_gi_quality[i].detail += "; " + ref_detail;
+      }
+      if (v != nullptr) g_gi_quality[i].Found(v, copies);
+      found += std::string(i ? ", " : "") + kGiQualityKeys[i] + " " +
+               (v != nullptr ? std::to_string(v[copies - 1]) + (copies == 1 ? " (by reference)" : "") : "not found");
+    }
+    Log(reshade::log::level::info, "Development: the game's GI quality variables: " + found + ".");
   }
   {
     float* percent = p3rdlss::FindFloatConsoleVariable(L"r.ScreenPercentage", &g_screen_percentage.detail);
@@ -3143,6 +3176,7 @@ void OnDestroyDevice(device* dev) {
   for (auto& v : g_rt_vars) v.Restore();
   for (auto& v : g_denoisers) v.Restore();
   g_gi_percent.Restore();
+  for (auto& v : g_gi_quality) v.Restore();
   if (g_reflex_ready.exchange(false)) g_reflex.Configure(false, 0);
   if (float* const bias = g_mip_bias_offset.exchange(nullptr)) {
     bias[0] = g_mip_bias_game[0];
@@ -3279,6 +3313,18 @@ void ApplyEngineVariables() {
       Log(reshade::log::level::info, text);
     }
     g_gi_percent.Apply(pct > 0.0f, pct);
+  }
+  for (int i = 0; i < kGiQualityCount; ++i) {  // development: dev\rt.txt
+    const int mode = g_gi_quality_modes[i];
+    static bool overridden[kGiQualityCount] = {};
+    if ((mode >= 0) != overridden[i] && g_gi_quality[i].values.load() != nullptr) {
+      overridden[i] = mode >= 0;
+      char text[120];
+      std::snprintf(text, sizeof(text), overridden[i] ? "%ls held at %d." : "%ls back to the game's.",
+                    kGiQualityVariables[i], mode);
+      Log(reshade::log::level::info, text);
+    }
+    g_gi_quality[i].Apply(mode >= 0, mode);
   }
   const bool dlss = g_config.enabled && g_dlss_available;
   // The jitter phases. The game's own changes of the variable land in [0] first, so [0] keeps its value; the jitter
