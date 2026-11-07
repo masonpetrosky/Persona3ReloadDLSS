@@ -34,6 +34,36 @@ A path tracer needs each hit's material: base color, normal, roughness, metallic
 
 Stage 0 decides.
 
+## Stage 0 findings (2026-11-07, Paulownia Mall, trace_013545)
+
+- Unreal 4.27 builds every ray tracing shader as a D3D12 collection of its own: 249 of them by the mall's first
+  frames, each with one shader. Ray generation: reflections (`RayTracingReflectionsRGS`,
+  `RayTracingDeferredReflectionsRGS`), GI (`GlobalIlluminationRGS`, the final gather's
+  `RayTracingCreateGatherPointsTraceRGS`), `AmbientOcclusionRGS`, `SkyLightRGS`, `RayTracingPrimaryRaysRGS`,
+  shadows (`OcclusionRGS`, 96 permutations). Hit: one `MaterialCHS` per material (about 120), `MaterialAHS` for the
+  masked ones in the same library, `DeferredMaterialCHS`, `OpaqueShadowCHS`, `HiddenMaterialCHS`, `DefaultMainCHS`.
+- One global root signature for all of them: tables t0-63, s0-15, u0-15 and root CBVs b0-b4, all in space 1.
+- A material hit shader binds only local resources: space 0 (`View`, `LocalVF`, `MaterialCollection0`/`1` and
+  `Material` constant buffers, the material's samplers and textures, `View_PrimitiveSceneData`,
+  `View_SkyIrradianceEnvironmentMap`, the vertex fetch buffers) and space 2 (`HitGroupSystemRootConstants`, index and
+  vertex buffers). It is self-contained through its hit table record: any ray generation shader that traces with
+  its payload gets the material evaluated.
+- The payload, `FPackedMaterialClosestHitPayload`, 64 bytes: `{float HitT; uint; float; uint[3]; uint[2]; uint;
+  uint; uint[2]; uint; uint[2]; uint}` (from the DXIL's type; the fields' packing comes next).
+- The pipelines the game dispatches with are invisible to add-ons: built from collections whose hit groups live
+  inside them, they have no top-level hit groups, and ReShade 6.8 then skips its pipeline events
+  (`d3d12_device.cpp`). ReShade also drops local root signatures when an add-on changes a pipeline. So route A means a
+  pipeline of our own, created natively (`ID3D12Device5::CreateStateObject`) from the game's collections, which keep
+  their local root signatures, plus our ray generation library and the game's global root signature.
+- The dispatch tables come as GPU addresses. The main hit group table: 1048 records of 128 bytes (a 32-byte shader
+  identifier, 96 bytes of local root arguments), probably material and shadow slots for about 524 geometries; the
+  reflections' gather table 1048 records of 64 bytes; 2 miss records. The top level is built every frame from 361
+  instances; its GPU address is what our shaders bind.
+- Next in stage 0: capture the collections' and combined pipelines' sub-objects natively (hit group export names,
+  local root signatures, associations); look GPU addresses up in the buffers we track to dump the tables and the
+  instances; check whether the game's identifiers work in a pipeline of ours that includes the same collections; and
+  the primary-ray test (0b).
+
 ## Rendering, once the crux is solved
 
 - Primary visibility from the G-buffer (no primary rays).
