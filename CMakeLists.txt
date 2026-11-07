@@ -53,11 +53,11 @@ set_source_files_properties(${CMAKE_BINARY_DIR}/version.rc PROPERTIES OBJECT_DEP
                             ${CMAKE_SOURCE_DIR}/src/stbn_64x64x64.bin)
 
 add_library(Persona3ReloadDLSS SHARED src/addon.cpp src/console_variables.cpp src/descriptors.cpp src/dlss.cpp
-            src/reflex.cpp ${CMAKE_BINARY_DIR}/version.rc ${SHADER_HEADERS})
+            src/reflex.cpp src/rt_capture.cpp ${CMAKE_BINARY_DIR}/version.rc ${SHADER_HEADERS})
 target_include_directories(Persona3ReloadDLSS PRIVATE src third_party/imgui ${SHADER_DIR})
 target_include_directories(Persona3ReloadDLSS SYSTEM PRIVATE ${DLSS_SDK_DIR}/include ${NVAPI_DIR})
 target_link_libraries(Persona3ReloadDLSS PRIVATE reshade_utils ${DLSS_SDK_DIR}/lib/nvsdk_ngx_s.lib
-                      ${NVAPI_DIR}/amd64/nvapi64.lib d3d12 dxgi)
+                      ${NVAPI_DIR}/amd64/nvapi64.lib d3d12 dxgi dxguid)
 set_target_properties(Persona3ReloadDLSS PROPERTIES SUFFIX ".addon64")
 
 # The HUD fix (docs/plan.md, "HUD fix"), a separate add-on. Its pixel shaders go into pipelines with the game's DXIL
@@ -99,3 +99,14 @@ target_sources(Persona3ReloadDLSS PRIVATE ${SHADER_DIR}/kRtAoFixCs.h)
 # DLSS Ray Reconstruction's guide buffers from the G-buffer (rr_guides.hlsl).
 dxil_shader(kRrGuidesCs rr_guides.hlsl cs_6_0 main)
 target_sources(Persona3ReloadDLSS PRIVATE ${SHADER_DIR}/kRrGuidesCs.h)
+# Path tracing, stage 0 (docs/pathtracing.md): primary rays against the game's acceleration structure (inline ray
+# tracing, shader model 6.5), and a ray generation library to test the game's shader identifiers in a pipeline of ours.
+dxil_shader(kPtPrimaryCs pt_primary.hlsl cs_6_5 main)
+target_sources(Persona3ReloadDLSS PRIVATE ${SHADER_DIR}/kPtPrimaryCs.h)
+add_custom_command(
+  OUTPUT ${SHADER_DIR}/kPtTestLib.h
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
+  COMMAND ${DXC} -nologo -T lib_6_3 -O3 -Vn kPtTestLib -Fh ${SHADER_DIR}/kPtTestLib.h ${CMAKE_SOURCE_DIR}/src/pt_test.hlsl
+  DEPENDS src/pt_test.hlsl
+  VERBATIM)
+target_sources(Persona3ReloadDLSS PRIVATE ${SHADER_DIR}/kPtTestLib.h)

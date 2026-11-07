@@ -1,0 +1,539 @@
+// Path tracing, stage 0: the game's D3D12 state objects recorded natively (rt_capture.hpp).
+// SPDX-License-Identifier: MIT
+
+// The C interface of d3d12.h, so the vtable layout (ID3D12Device5Vtbl) gives the slot of CreateStateObject.
+#define CINTERFACE
+#include <windows.h>
+#include <d3d12.h>
+
+#include "rt_capture.hpp"
+
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace p3rdlss::rtcapture {
+namespace {
+
+// A deep copy of one sub-object.
+struct Sub {
+  D3D12_STATE_SUBOBJECT_TYPE type = D3D12_STATE_SUBOBJECT_TYPE_MAX_VALID;
+  D3D12_STATE_OBJECT_FLAGS flags = D3D12_STATE_OBJECT_FLAG_NONE;  // STATE_OBJECT_CONFIG
+  ID3D12RootSignature* root_signature = nullptr;                  // GLOBAL_ / LOCAL_ROOT_SIGNATURE
+  UINT node_mask = 0;                                              // NODE_MASK
+  std::vector<uint8_t> code;                                       // DXIL_LIBRARY (pipelines only)
+  std::vector<std::wstring> names;      // DXIL_LIBRARY / EXISTING_COLLECTION exports, association exports
+  std::vector<std::wstring> renames;    // DXIL_LIBRARY / EXISTING_COLLECTION: ExportToRename ("" for none)
+  std::vector<D3D12_EXPORT_FLAGS> export_flags;
+  ID3D12StateObject* collection = nullptr;  // EXISTING_COLLECTION
+  int target = -1;                          // SUBOBJECT_TO_EXPORTS_ASSOCIATION: index of the associated sub-object
+  std::wstring target_name;                 // DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION
+  D3D12_RAYTRACING_SHADER_CONFIG shader_config = {};
+  D3D12_RAYTRACING_PIPELINE_CONFIG pipeline_config = {};
+  D3D12_RAYTRACING_PIPELINE_CONFIG1 pipeline_config1 = {};
+  D3D12_HIT_GROUP_TYPE hit_type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+  std::wstring hit_name, any_hit, closest_hit, intersection;  // HIT_GROUP
+};
+
+struct Info {
+  D3D12_STATE_OBJECT_TYPE type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+  std::vector<Sub> subs;
+  uint64_t serial = 0;
+  bool complete = true;  // every sub-object type was understood
+};
+
+using CreateStateObjectFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device5*, const D3D12_STATE_OBJECT_DESC*, REFIID,
+                                                        void**);
+
+std::mutex g_mutex;
+std::unordered_map<void*, Info> g_infos;  // by ID3D12StateObject*
+CreateStateObjectFn g_original = nullptr;
+void** g_slot = nullptr;
+void* g_hook = nullptr;
+std::function<void(const std::string&)> g_write;
+uint64_t g_serial = 0;
+thread_local bool g_ours = false;  // our own CreateStateObject calls are not recorded
+
+std::string Narrow(const std::wstring& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (wchar_t c : s) out += c < 128 ? static_cast<char>(c) : '?';
+  return out;
+}
+
+std::wstring Copy(LPCWSTR s) { return s != nullptr ? std::wstring(s) : std::wstring(); }
+
+const char* TypeName(D3D12_STATE_SUBOBJECT_TYPE type) {
+  switch (type) {
+    case D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG: return "state object config";
+    case D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE: return "global root signature";
+    case D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE: return "local root signature";
+    case D3D12_STATE_SUBOBJECT_TYPE_NODE_MASK: return "node mask";
+    case D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY: return "library";
+    case D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION: return "existing collection";
+    case D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION: return "association";
+    case D3D12_STATE_SUBOBJECT_TYPE_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION: return "DXIL association";
+    case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG: return "shader config";
+    case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG: return "pipeline config";
+    case D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP: return "hit group";
+    case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1: return "pipeline config 1";
+    default: return "unknown";
+  }
+}
+
+void CopyExports(UINT count, const D3D12_EXPORT_DESC* exports, Sub* sub) {
+  for (UINT i = 0; i < count && exports != nullptr; ++i) {
+    sub->names.push_back(Copy(exports[i].Name));
+    sub->renames.push_back(Copy(exports[i].ExportToRename));
+    sub->export_flags.push_back(exports[i].Flags);
+  }
+}
+
+Info Record(const D3D12_STATE_OBJECT_DESC& desc) {
+  Info info;
+  info.type = desc.Type;
+  info.subs.resize(desc.NumSubobjects);
+  for (UINT i = 0; i < desc.NumSubobjects; ++i) {
+    const D3D12_STATE_SUBOBJECT& s = desc.pSubobjects[i];
+    Sub& out = info.subs[i];
+    out.type = s.Type;
+    switch (s.Type) {
+      case D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG:
+        out.flags = static_cast<const D3D12_STATE_OBJECT_CONFIG*>(s.pDesc)->Flags;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE:
+        out.root_signature = static_cast<const D3D12_GLOBAL_ROOT_SIGNATURE*>(s.pDesc)->pGlobalRootSignature;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE:
+        out.root_signature = static_cast<const D3D12_LOCAL_ROOT_SIGNATURE*>(s.pDesc)->pLocalRootSignature;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_NODE_MASK:
+        out.node_mask = static_cast<const D3D12_NODE_MASK*>(s.pDesc)->NodeMask;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY: {
+        const auto* d = static_cast<const D3D12_DXIL_LIBRARY_DESC*>(s.pDesc);
+        if (desc.Type == D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE && d->DXILLibrary.pShaderBytecode != nullptr) {
+          const auto* code = static_cast<const uint8_t*>(d->DXILLibrary.pShaderBytecode);
+          out.code.assign(code, code + d->DXILLibrary.BytecodeLength);
+        }
+        CopyExports(d->NumExports, d->pExports, &out);
+        break;
+      }
+      case D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION: {
+        const auto* d = static_cast<const D3D12_EXISTING_COLLECTION_DESC*>(s.pDesc);
+        out.collection = d->pExistingCollection;
+        CopyExports(d->NumExports, d->pExports, &out);
+        break;
+      }
+      case D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION: {
+        const auto* d = static_cast<const D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION*>(s.pDesc);
+        if (d->pSubobjectToAssociate >= desc.pSubobjects &&
+            d->pSubobjectToAssociate < desc.pSubobjects + desc.NumSubobjects)
+          out.target = static_cast<int>(d->pSubobjectToAssociate - desc.pSubobjects);
+        else
+          info.complete = false;
+        for (UINT k = 0; k < d->NumExports && d->pExports != nullptr; ++k) out.names.push_back(Copy(d->pExports[k]));
+        break;
+      }
+      case D3D12_STATE_SUBOBJECT_TYPE_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION: {
+        const auto* d = static_cast<const D3D12_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION*>(s.pDesc);
+        out.target_name = Copy(d->SubobjectToAssociate);
+        for (UINT k = 0; k < d->NumExports && d->pExports != nullptr; ++k) out.names.push_back(Copy(d->pExports[k]));
+        break;
+      }
+      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG:
+        out.shader_config = *static_cast<const D3D12_RAYTRACING_SHADER_CONFIG*>(s.pDesc);
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG:
+        out.pipeline_config = *static_cast<const D3D12_RAYTRACING_PIPELINE_CONFIG*>(s.pDesc);
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1:
+        out.pipeline_config1 = *static_cast<const D3D12_RAYTRACING_PIPELINE_CONFIG1*>(s.pDesc);
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP: {
+        const auto* d = static_cast<const D3D12_HIT_GROUP_DESC*>(s.pDesc);
+        out.hit_type = d->Type;
+        out.hit_name = Copy(d->HitGroupExport);
+        out.any_hit = Copy(d->AnyHitShaderImport);
+        out.closest_hit = Copy(d->ClosestHitShaderImport);
+        out.intersection = Copy(d->IntersectionShaderImport);
+        break;
+      }
+      default:
+        info.complete = false;
+        break;
+    }
+  }
+  return info;
+}
+
+std::string Describe(const void* object, const Info& info) {
+  std::string text;
+  char line[512];
+  std::snprintf(line, sizeof(line), "state object %p #%llu %s%s\n", object,
+                static_cast<unsigned long long>(info.serial),
+                info.type == D3D12_STATE_OBJECT_TYPE_COLLECTION ? "collection" : "ray tracing pipeline",
+                info.complete ? "" : " (incomplete record)");
+  text += line;
+  for (size_t i = 0; i < info.subs.size(); ++i) {
+    const Sub& s = info.subs[i];
+    std::snprintf(line, sizeof(line), "  [%zu] %s", i, TypeName(s.type));
+    text += line;
+    switch (s.type) {
+      case D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG:
+        std::snprintf(line, sizeof(line), " flags 0x%x", static_cast<unsigned>(s.flags));
+        text += line;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE:
+      case D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE:
+        std::snprintf(line, sizeof(line), " %p", static_cast<void*>(s.root_signature));
+        text += line;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY:
+      case D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION:
+        if (s.collection != nullptr) {
+          std::snprintf(line, sizeof(line), " %p", static_cast<void*>(s.collection));
+          text += line;
+        }
+        if (!s.code.empty()) {
+          std::snprintf(line, sizeof(line), " (%zu bytes)", s.code.size());
+          text += line;
+        }
+        text += s.names.empty() ? " exports all" : " exports";
+        for (size_t k = 0; k < s.names.size(); ++k)
+          text += " " + Narrow(s.names[k]) + (s.renames[k].empty() ? "" : "<-" + Narrow(s.renames[k]));
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION:
+        std::snprintf(line, sizeof(line), " of [%d] to", s.target);
+        text += line;
+        for (const std::wstring& name : s.names) text += " " + Narrow(name);
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION:
+        text += " of " + Narrow(s.target_name) + " to";
+        for (const std::wstring& name : s.names) text += " " + Narrow(name);
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG:
+        std::snprintf(line, sizeof(line), " payload %u attributes %u", s.shader_config.MaxPayloadSizeInBytes,
+                      s.shader_config.MaxAttributeSizeInBytes);
+        text += line;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG:
+        std::snprintf(line, sizeof(line), " recursion %u", s.pipeline_config.MaxTraceRecursionDepth);
+        text += line;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP:
+        text += " " + Narrow(s.hit_name) + ": closest " + Narrow(s.closest_hit) + ", any " + Narrow(s.any_hit) +
+                ", intersection " + Narrow(s.intersection);
+        break;
+      default:
+        break;
+    }
+    text += "\n";
+  }
+  return text;
+}
+
+HRESULT STDMETHODCALLTYPE HookCreateStateObject(ID3D12Device5* self, const D3D12_STATE_OBJECT_DESC* desc, REFIID riid,
+                                                void** out) {
+  const HRESULT hr = g_original(self, desc, riid, out);
+  if (g_ours || FAILED(hr) || desc == nullptr || out == nullptr || *out == nullptr) return hr;
+  Info info = Record(*desc);
+  std::string text;
+  std::function<void(const std::string&)> write;
+  {
+    std::lock_guard lock(g_mutex);
+    info.serial = ++g_serial;
+    write = g_write;
+    if (write) text = Describe(*out, info);
+    g_infos[*out] = std::move(info);
+  }
+  if (write && !text.empty()) write(text);
+  return hr;
+}
+
+// The exports of a recorded state object that can have shader identifiers: hit groups, and every library export (ray
+// generation, miss and callable shaders; closest-hit and any-hit functions get none and are skipped later), including
+// those of its collections.
+void CollectNames(const Info& info, std::vector<std::wstring>* names, int depth = 0) {
+  for (const Sub& s : info.subs) {
+    if (s.type == D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP) {
+      names->push_back(s.hit_name);
+    } else if (s.type == D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY) {
+      for (const std::wstring& name : s.names) names->push_back(name);
+    } else if (s.type == D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION && depth == 0) {
+      if (!s.names.empty()) {
+        for (const std::wstring& name : s.names) names->push_back(name);
+      } else if (const auto it = g_infos.find(s.collection); it != g_infos.end()) {
+        CollectNames(it->second, names, depth + 1);
+      }
+    }
+  }
+}
+
+// Builds a state object from a recorded one, with `library` (if any) added as one more DXIL library.
+HRESULT Rebuild(ID3D12Device5* device, const Info& info, const void* library, size_t library_size,
+                ID3D12StateObject** out) {
+  struct Storage {
+    D3D12_STATE_OBJECT_CONFIG config;
+    D3D12_GLOBAL_ROOT_SIGNATURE global;
+    D3D12_LOCAL_ROOT_SIGNATURE local;
+    D3D12_NODE_MASK node;
+    D3D12_DXIL_LIBRARY_DESC library;
+    D3D12_EXISTING_COLLECTION_DESC collection;
+    D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION association;
+    D3D12_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION dxil_association;
+    D3D12_RAYTRACING_SHADER_CONFIG shader_config;
+    D3D12_RAYTRACING_PIPELINE_CONFIG pipeline_config;
+    D3D12_RAYTRACING_PIPELINE_CONFIG1 pipeline_config1;
+    D3D12_HIT_GROUP_DESC hit_group;
+    std::vector<D3D12_EXPORT_DESC> exports;
+    std::vector<LPCWSTR> names;
+  };
+  const size_t n = info.subs.size() + (library != nullptr ? 1 : 0);
+  std::vector<Storage> storage(n);
+  std::vector<D3D12_STATE_SUBOBJECT> subs(n);
+  const auto exports = [](const Sub& s, Storage* st) {
+    for (size_t k = 0; k < s.names.size(); ++k)
+      st->exports.push_back({s.names[k].c_str(), s.renames[k].empty() ? nullptr : s.renames[k].c_str(),
+                             s.export_flags[k]});
+  };
+  for (size_t i = 0; i < info.subs.size(); ++i) {
+    const Sub& s = info.subs[i];
+    Storage& st = storage[i];
+    subs[i].Type = s.type;
+    switch (s.type) {
+      case D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG:
+        st.config.Flags = s.flags;
+        subs[i].pDesc = &st.config;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE:
+        st.global.pGlobalRootSignature = s.root_signature;
+        subs[i].pDesc = &st.global;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE:
+        st.local.pLocalRootSignature = s.root_signature;
+        subs[i].pDesc = &st.local;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_NODE_MASK:
+        st.node.NodeMask = s.node_mask;
+        subs[i].pDesc = &st.node;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY:
+        if (s.code.empty()) return E_INVALIDARG;
+        exports(s, &st);
+        st.library.DXILLibrary = {s.code.data(), s.code.size()};
+        st.library.NumExports = static_cast<UINT>(st.exports.size());
+        st.library.pExports = st.exports.empty() ? nullptr : st.exports.data();
+        subs[i].pDesc = &st.library;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION:
+        exports(s, &st);
+        st.collection.pExistingCollection = s.collection;
+        st.collection.NumExports = static_cast<UINT>(st.exports.size());
+        st.collection.pExports = st.exports.empty() ? nullptr : st.exports.data();
+        subs[i].pDesc = &st.collection;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION:
+        if (s.target < 0 || static_cast<size_t>(s.target) >= info.subs.size()) return E_INVALIDARG;
+        for (const std::wstring& name : s.names) st.names.push_back(name.c_str());
+        st.association.pSubobjectToAssociate = &subs[s.target];
+        st.association.NumExports = static_cast<UINT>(st.names.size());
+        st.association.pExports = st.names.empty() ? nullptr : st.names.data();
+        subs[i].pDesc = &st.association;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION:
+        for (const std::wstring& name : s.names) st.names.push_back(name.c_str());
+        st.dxil_association.SubobjectToAssociate = s.target_name.c_str();
+        st.dxil_association.NumExports = static_cast<UINT>(st.names.size());
+        st.dxil_association.pExports = st.names.empty() ? nullptr : st.names.data();
+        subs[i].pDesc = &st.dxil_association;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG:
+        st.shader_config = s.shader_config;
+        subs[i].pDesc = &st.shader_config;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG:
+        st.pipeline_config = s.pipeline_config;
+        subs[i].pDesc = &st.pipeline_config;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1:
+        st.pipeline_config1 = s.pipeline_config1;
+        subs[i].pDesc = &st.pipeline_config1;
+        break;
+      case D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP:
+        st.hit_group.HitGroupExport = s.hit_name.c_str();
+        st.hit_group.Type = s.hit_type;
+        st.hit_group.AnyHitShaderImport = s.any_hit.empty() ? nullptr : s.any_hit.c_str();
+        st.hit_group.ClosestHitShaderImport = s.closest_hit.empty() ? nullptr : s.closest_hit.c_str();
+        st.hit_group.IntersectionShaderImport = s.intersection.empty() ? nullptr : s.intersection.c_str();
+        subs[i].pDesc = &st.hit_group;
+        break;
+      default:
+        return E_INVALIDARG;
+    }
+  }
+  if (library != nullptr) {
+    Storage& st = storage[n - 1];
+    st.library.DXILLibrary = {library, library_size};
+    st.library.NumExports = 0;
+    st.library.pExports = nullptr;
+    subs[n - 1] = {D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &st.library};
+  }
+  const D3D12_STATE_OBJECT_DESC desc = {info.type, static_cast<UINT>(n), subs.data()};
+  g_ours = true;
+  const HRESULT hr = device->lpVtbl->CreateStateObject(device, &desc, IID_ID3D12StateObject,
+                                                       reinterpret_cast<void**>(out));
+  g_ours = false;
+  return hr;
+}
+
+std::string Hex(const void* data, size_t size) {
+  std::string out;
+  char b[4];
+  for (size_t i = 0; i < size; ++i) {
+    std::snprintf(b, sizeof(b), "%02x", static_cast<const uint8_t*>(data)[i]);
+    out += b;
+  }
+  return out;
+}
+
+}  // namespace
+
+bool Install(void* native_device, std::function<void(const std::string&)> write) {
+  if (g_slot != nullptr || native_device == nullptr) return g_slot != nullptr;
+  auto* const device = static_cast<ID3D12Device*>(native_device);
+  ID3D12Device5* device5 = nullptr;
+  if (FAILED(device->lpVtbl->QueryInterface(device, IID_ID3D12Device5, reinterpret_cast<void**>(&device5))))
+    return false;
+  void** const vtable = *reinterpret_cast<void***>(device5);
+  void** const slot = vtable + offsetof(ID3D12Device5Vtbl, CreateStateObject) / sizeof(void*);
+  device5->lpVtbl->Release(device5);
+  DWORD old = 0;
+  if (!VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) return false;
+  {
+    std::lock_guard lock(g_mutex);
+    g_write = std::move(write);
+    g_original = reinterpret_cast<CreateStateObjectFn>(*slot);
+    g_hook = reinterpret_cast<void*>(&HookCreateStateObject);
+    *slot = g_hook;
+    g_slot = slot;
+  }
+  VirtualProtect(slot, sizeof(void*), old, &old);
+  FlushInstructionCache(GetCurrentProcess(), slot, sizeof(void*));
+  return true;
+}
+
+void Uninstall() {
+  if (g_slot == nullptr) return;
+  DWORD old = 0;
+  if (VirtualProtect(g_slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) {
+    if (*g_slot == g_hook) *g_slot = reinterpret_cast<void*>(g_original);
+    VirtualProtect(g_slot, sizeof(void*), old, &old);
+  }
+  std::lock_guard lock(g_mutex);
+  g_slot = nullptr;
+  g_write = nullptr;
+}
+
+bool Known(void* state_object, std::string* summary) {
+  std::lock_guard lock(g_mutex);
+  const auto it = g_infos.find(state_object);
+  if (it == g_infos.end()) return false;
+  if (summary != nullptr) {
+    size_t collections = 0, libraries = 0, hit_groups = 0;
+    for (const Sub& s : it->second.subs) {
+      collections += s.type == D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+      libraries += s.type == D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+      hit_groups += s.type == D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP;
+    }
+    char text[160];
+    std::snprintf(text, sizeof(text), "#%llu %s, %zu collections, %zu libraries, %zu hit groups%s",
+                  static_cast<unsigned long long>(it->second.serial),
+                  it->second.type == D3D12_STATE_OBJECT_TYPE_COLLECTION ? "collection" : "ray tracing pipeline",
+                  collections, libraries, hit_groups, it->second.complete ? "" : " (incomplete record)");
+    *summary = text;
+  }
+  return true;
+}
+
+std::string CompareIdentifiers(void* native_device, void* game_pipeline, const void* library, size_t library_size,
+                               const wchar_t* raygen) {
+  Info info;
+  std::vector<std::wstring> names;
+  {
+    std::lock_guard lock(g_mutex);
+    const auto it = g_infos.find(game_pipeline);
+    if (it == g_infos.end()) return "the pipeline was not seen being created";
+    info = it->second;
+    CollectNames(info, &names);
+  }
+  if (info.type != D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE) return "not a ray tracing pipeline";
+  if (!info.complete) return "its record is incomplete";
+
+  auto* const device = static_cast<ID3D12Device*>(native_device);
+  ID3D12Device5* device5 = nullptr;
+  if (FAILED(device->lpVtbl->QueryInterface(device, IID_ID3D12Device5, reinterpret_cast<void**>(&device5))))
+    return "no ID3D12Device5";
+  auto* const game = static_cast<ID3D12StateObject*>(game_pipeline);
+  ID3D12StateObjectProperties* game_props = nullptr;
+  if (FAILED(game->lpVtbl->QueryInterface(game, IID_ID3D12StateObjectProperties,
+                                          reinterpret_cast<void**>(&game_props)))) {
+    device5->lpVtbl->Release(device5);
+    return "no ID3D12StateObjectProperties";
+  }
+  std::vector<std::pair<std::wstring, std::vector<uint8_t>>> ids;
+  for (const std::wstring& name : names) {
+    const void* const id = game_props->lpVtbl->GetShaderIdentifier(game_props, name.c_str());
+    if (id == nullptr) continue;
+    const auto* const bytes = static_cast<const uint8_t*>(id);
+    ids.emplace_back(name, std::vector<uint8_t>(bytes, bytes + D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES));
+  }
+  game_props->lpVtbl->Release(game_props);
+
+  std::string report;
+  char text[512];
+  std::snprintf(text, sizeof(text), "%zu exports, %zu with identifiers in the game's pipeline", names.size(),
+                ids.size());
+  report = text;
+  for (int pass = 0; pass < 2; ++pass) {
+    ID3D12StateObject* ours = nullptr;
+    const HRESULT hr = Rebuild(device5, info, pass == 1 ? library : nullptr, pass == 1 ? library_size : 0, &ours);
+    if (FAILED(hr) || ours == nullptr) {
+      std::snprintf(text, sizeof(text), "; %s: creation failed 0x%08lx", pass == 0 ? "exact copy" : "with ours",
+                    static_cast<unsigned long>(hr));
+      report += text;
+      continue;
+    }
+    ID3D12StateObjectProperties* props = nullptr;
+    size_t same = 0, missing = 0;
+    std::string example;
+    bool raygen_ok = false;
+    if (SUCCEEDED(ours->lpVtbl->QueryInterface(ours, IID_ID3D12StateObjectProperties,
+                                               reinterpret_cast<void**>(&props)))) {
+      for (const auto& [name, id] : ids) {
+        const void* const mine = props->lpVtbl->GetShaderIdentifier(props, name.c_str());
+        if (mine == nullptr) {
+          ++missing;
+        } else if (std::memcmp(mine, id.data(), id.size()) == 0) {
+          ++same;
+        } else if (example.empty()) {
+          example = " (e.g. " + Narrow(name) + ": game " + Hex(id.data(), 8) + ", ours " + Hex(mine, 8) + ")";
+        }
+      }
+      raygen_ok = pass == 1 && raygen != nullptr && props->lpVtbl->GetShaderIdentifier(props, raygen) != nullptr;
+      props->lpVtbl->Release(props);
+    }
+    ours->lpVtbl->Release(ours);
+    std::snprintf(text, sizeof(text), "; %s: %zu of %zu identical, %zu missing%s", pass == 0 ? "exact copy" : "with ours",
+                  same, ids.size(), missing, pass == 1 ? (raygen_ok ? ", our ray generation shader found" : ", our ray generation shader MISSING") : "");
+    report += text + example;
+  }
+  device5->lpVtbl->Release(device5);
+  return report;
+}
+
+}  // namespace p3rdlss::rtcapture

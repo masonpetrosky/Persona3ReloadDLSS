@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -38,11 +39,14 @@
 #include "descriptors.hpp"
 #include "dlss.hpp"
 #include "reflex.hpp"
+#include "rt_capture.hpp"
 #include "state_tracking.hpp"
 #include "kMotionVectorsCs.h"
 #include "kRtAoCompositePs.h"
 #include "kRtAoFixCs.h"
 #include "kRrGuidesCs.h"
+#include "kPtPrimaryCs.h"
+#include "kPtTestLib.h"
 
 extern "C" __declspec(dllexport) const char* NAME = "Persona 3 Reload DLSS";
 extern "C" __declspec(dllexport) const char* DESCRIPTION =
@@ -111,8 +115,12 @@ struct TaaConstants {
   // TranslatedWorldToView, a rotation without translation), row major for row vectors, for Ray Reconstruction.
   float translated_world_to_clip[16] = {};
   float translated_world_to_view[16] = {};
+  // Unreal 4.27's next View member, WorldToClip: Translate(PreViewTranslation) * TranslatedWorldToClip, so its first
+  // three rows are TranslatedWorldToClip's and its fourth gives the camera (path tracing, stage 0: checked there).
+  float world_to_clip[16] = {};
 };
 constexpr uint32_t kTranslatedWorldToClip = 0;     // View: float4x4, bytes 0-63
+constexpr uint32_t kWorldToClip = 64;              // View: float4x4, bytes 64-127
 constexpr uint32_t kTranslatedWorldToView = 192;   // View: float4x4, bytes 192-255
 
 // motion_vectors.hlsl's root constants (b0).
@@ -427,6 +435,48 @@ resource g_rr_guides[3] = {};  // diffuse albedo, specular albedo, normals with 
 resource_view g_rr_guide_uavs[3] = {};
 pipeline_layout g_rr_layout = {0};
 pipeline g_rr_pipeline = {0};
+
+// Path tracing, stage 0 (docs/pathtracing.md), development only: the frame's top-level acceleration structure (its GPU
+// address, as ReShade gives acceleration structures), and the primary-ray test against it (pt_primary.hlsl) on
+// request (dev\ptprimary.txt), dumped as <frame>_ptprimary_<w>x<h>.bin (the game's depth, ours).
+std::atomic<uint64_t> g_tlas_va{0};
+std::atomic<uint64_t> g_tlas_frame{0};
+std::atomic<uint32_t> g_tlas_instances{0};
+std::atomic<int> g_pt_requests{0};  // frames left to try the primary-ray test in
+pipeline_layout g_pt_layout = {0};
+pipeline g_pt_pipeline = {0};
+bool g_pt_failed = false;
+resource g_pt_texture = {0};
+resource_view g_pt_uav = {0};
+struct PtConstants {
+  float clip_to_translated_world[16];
+  float translated_world_to_clip[16];
+  float camera_world[3];
+  uint32_t pad0;
+  uint32_t size[2];
+  uint32_t pad1[2];
+};
+static_assert(sizeof(PtConstants) == 40 * 4);
+
+// Development: the game's buffers by GPU virtual address (D3D12 hands shader tables and instance descriptions over as
+// addresses), to find what an address points into.
+struct GpuBuffer {
+  resource res;
+  uint64_t size;
+};
+std::shared_mutex g_va_mutex;
+std::map<uint64_t, GpuBuffer> g_va_buffers;
+
+bool FindBuffer(uint64_t va, resource* res, uint64_t* offset) {
+  std::shared_lock lock(g_va_mutex);
+  auto it = g_va_buffers.upper_bound(va);
+  if (it == g_va_buffers.begin()) return false;
+  --it;
+  if (va >= it->first + it->second.size) return false;
+  *res = it->second.res;
+  *offset = va - it->first;
+  return true;
+}
 bool g_rr_failed = false;
 
 // Development: the pass that corrects the ray traced AO texture in place (AoFix, rt_ao_fix.hlsl), under g_aofix_mutex.
@@ -927,9 +977,13 @@ bool OnDevDrawIndexed(command_list* cmd, uint32_t indices, uint32_t instances, u
 // in an upload heap (at most 8 MB); otherwise the trace line says where it lives.
 std::string DevDumpShaderTable(device* dev, const char* kind, resource res, uint64_t offset, uint64_t size,
                                uint32_t n) {
-  if (res == 0 || size == 0) return {};
+  if (size == 0) return {};
+  // D3D12 gives the tables as GPU addresses (ReShade: no resource, the address as the offset).
+  if (res == 0 && !FindBuffer(offset, &res, &offset)) return std::string(" ") + kind + " at an unknown address";
   const resource_desc desc = dev->get_resource_desc(res);
-  if (desc.heap != memory_heap::upload) return std::string(" ") + kind + " not in an upload heap";
+  if (desc.heap != memory_heap::upload)
+    return std::string(" ") + kind + " in a buffer of " + std::to_string(desc.buffer.size) + " bytes, heap " +
+           std::to_string(static_cast<int>(desc.heap));
   std::vector<uint8_t> bytes(static_cast<size_t>((std::min)(size, uint64_t{8} << 20)));
   if (!ReadBuffer(dev, buffer_range{res, offset, bytes.size()}, 0, static_cast<uint32_t>(bytes.size()), bytes.data()))
     return std::string(" ") + kind + " unreadable";
@@ -977,6 +1031,36 @@ bool OnDispatchRays(command_list* cmd, resource raygen, uint64_t raygen_offset, 
       tables += DevDumpShaderTable(dev, "rg", raygen, raygen_offset, raygen_size, n);
       tables += DevDumpShaderTable(dev, "ms", miss, miss_offset, miss_size, n);
       tables += DevDumpShaderTable(dev, "hg", hit, hit_offset, hit_size, n);
+      // The identifier test, once per pipeline bound in the traced frame (rt_capture.cpp): do the game's shader
+      // identifiers hold in a copy of its pipeline, and in one with a ray generation shader of ours added?
+      static std::mutex tested_mutex;
+      static std::unordered_set<uint64_t> tested;
+      static uint64_t tested_frame = 0;
+      const auto* const data = cmd->get_private_data<CmdData>();
+      const uint64_t bound = data != nullptr ? data->current.handle : 0;
+      bool run = false;
+      {
+        std::lock_guard lock(tested_mutex);
+        if (tested_frame != g_frame.load()) {
+          tested.clear();
+          tested_frame = g_frame.load();
+        }
+        run = bound != 0 && tested.insert(bound).second;
+      }
+      if (run) {
+        std::string summary;
+        char head[96];
+        std::snprintf(head, sizeof(head), "Development: identifier test, pipeline %llx",
+                      static_cast<unsigned long long>(bound));
+        if (p3rdlss::rtcapture::Known(reinterpret_cast<void*>(bound), &summary)) {
+          const std::string report = p3rdlss::rtcapture::CompareIdentifiers(
+              reinterpret_cast<void*>(dev->get_native()), reinterpret_cast<void*>(bound), kPtTestLib,
+              sizeof(kPtTestLib), L"PtTestRayGen");
+          Log(reshade::log::level::info, std::string(head) + " (" + summary + "): " + report + ".");
+        } else {
+          Log(reshade::log::level::info, std::string(head) + ": not seen being created.");
+        }
+      }
     }
     DevTrace(cmd, "rays", width, height, depth, tables);
   }
@@ -986,7 +1070,14 @@ bool OnBuildAccelerationStructure(command_list* cmd, acceleration_structure_type
                                   uint32_t input_count, const acceleration_structure_build_input* inputs, resource,
                                   uint64_t, resource_view, resource_view dest, acceleration_structure_build_mode mode) {
   ++g_rt_builds_now;
-  if (type == acceleration_structure_type::top_level) ++g_rt_top_now;
+  if (type == acceleration_structure_type::top_level) {
+    ++g_rt_top_now;
+    if (dest != 0) {  // path tracing: the frame's scene (D3D12: the view handle is the structure's GPU address)
+      g_tlas_va = dest.handle;
+      g_tlas_frame = g_frame.load();
+      g_tlas_instances = inputs != nullptr && input_count != 0 ? inputs[0].instances.count : 0;
+    }
+  }
   if (g_config.dev_dumps) {
     std::string extra;
     if (g_trace_frame.load(std::memory_order_relaxed) == g_frame.load(std::memory_order_relaxed) && inputs != nullptr &&
@@ -1004,10 +1095,15 @@ bool OnBuildAccelerationStructure(command_list* cmd, acceleration_structure_type
                       static_cast<unsigned long long>(in.instances.offset), in.instances.count,
                       in.instances.array_of_pointers ? " (pointers)" : "");
         extra = text;
-        if (in.instances.buffer != 0 && in.instances.count != 0 && !in.instances.array_of_pointers) {
+        resource instances = in.instances.buffer;
+        uint64_t instances_offset = in.instances.offset;
+        if (instances == 0 && !FindBuffer(instances_offset, &instances, &instances_offset)) {
+          extra += " instances at an unknown address";
+        } else if (in.instances.count != 0 && !in.instances.array_of_pointers) {
           std::vector<uint8_t> bytes(size_t{64} * in.instances.count);
-          if (dev->get_resource_desc(in.instances.buffer).heap == memory_heap::upload &&
-              ReadBuffer(dev, buffer_range{in.instances.buffer, in.instances.offset, bytes.size()}, 0,
+          const resource_desc idesc = dev->get_resource_desc(instances);
+          if (idesc.heap == memory_heap::upload &&
+              ReadBuffer(dev, buffer_range{instances, instances_offset, bytes.size()}, 0,
                          static_cast<uint32_t>(bytes.size()), bytes.data())) {
             char name[48];
             std::snprintf(name, sizeof(name), "tlas_%06llu.bin", static_cast<unsigned long long>(g_frame.load()));
@@ -1016,7 +1112,7 @@ bool OnBuildAccelerationStructure(command_list* cmd, acceleration_structure_type
               std::fclose(f);
             }
           } else {
-            extra += " instances not readable";
+            extra += " instances in heap " + std::to_string(static_cast<int>(idesc.heap)) + ", not readable";
           }
         }
       } else if (in.type == acceleration_structure_build_input_type::triangles) {
@@ -1135,6 +1231,14 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
                     g_aoc_on ? "on" : "off", g_aoc_skip.load(), g_aoc_flags.load(), g_aofix_on ? "on" : "off",
                     g_config.rt_ao_characters.load(), g_gi_characters.load());
       Log(reshade::log::level::info, "Development: ray tracing " + modes + aoc + " (dev\\rt.txt).");
+    }
+  }
+  if (frame % 30 == 5) {  // dev\ptprimary.txt: the primary-ray test (path tracing, stage 0b) in the next DLSS frame
+    std::error_code error;
+    if (fs::exists(g_dev_dir / L"ptprimary.txt", error)) {
+      fs::remove(g_dev_dir / L"ptprimary.txt", error);
+      g_pt_requests = 60;
+      Log(reshade::log::level::info, "Development: primary rays requested (dev\\ptprimary.txt).");
     }
   }
   if (frame % 30 == 15) {
@@ -1384,7 +1488,8 @@ bool ReadTaaConstants(device* dev, const p3rdlss::Descriptors& descriptors, cons
   if (!ReadBuffer(dev, data.cbvs[view], kTranslatedWorldToClip, sizeof(out->translated_world_to_clip),
                   out->translated_world_to_clip) ||
       !ReadBuffer(dev, data.cbvs[view], kTranslatedWorldToView, sizeof(out->translated_world_to_view),
-                  out->translated_world_to_view)) {
+                  out->translated_world_to_view) ||
+      !ReadBuffer(dev, data.cbvs[view], kWorldToClip, sizeof(out->world_to_clip), out->world_to_clip)) {
     *why = "its View matrices could not be read";
     return false;
   }
@@ -1550,7 +1655,14 @@ bool IsNoiseTexture(const resource_desc& desc) {
          (desc.texture.format == format::r8g8_unorm || desc.texture.format == format::r8g8_typeless);
 }
 
-void OnInitResource(device*, const resource_desc& desc, const subresource_data*, resource_usage state, resource res) {
+void OnInitResource(device* dev, const resource_desc& desc, const subresource_data*, resource_usage state,
+                    resource res) {
+  if (g_config.dev_dumps && desc.type == resource_type::buffer && dev->get_api() == device_api::d3d12 && res != 0) {
+    if (const uint64_t va = reinterpret_cast<ID3D12Resource*>(res.handle)->GetGPUVirtualAddress(); va != 0) {
+      std::unique_lock lock(g_va_mutex);
+      g_va_buffers[va] = {res, desc.buffer.size};
+    }
+  }
   if (!IsNoiseTexture(desc)) return;
   std::lock_guard lock(g_rg8_mutex);
   const uint32_t count = g_rg8_count.load();
@@ -2603,8 +2715,184 @@ bool RunGuidesPass(command_list* cmd, resource depth, format depth_format, uint3
   return true;
 }
 
+// A 4x4 inverse (row major), false when singular.
+bool Invert4x4(const float m[16], float out[16]) {
+  double a[16], inv[16];
+  for (int i = 0; i < 16; ++i) a[i] = m[i];
+  inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] +
+           a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+  inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] -
+           a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+  inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] +
+           a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+  inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] -
+            a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+  inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] -
+           a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+  inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] +
+           a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+  inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] -
+           a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+  inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] +
+            a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+  inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] +
+           a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+  inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] -
+           a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+  inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] +
+            a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+  inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] -
+            a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+  inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] -
+           a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+  inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] +
+           a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+  inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] -
+            a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+  inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] +
+            a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+  const double det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+  if (std::fabs(det) < 1e-30) return false;
+  for (int i = 0; i < 16; ++i) out[i] = static_cast<float>(inv[i] / det);
+  return true;
+}
+
+// The camera's world position from View: WorldToClip = Translate(PreViewTranslation) * TranslatedWorldToClip (row
+// vectors), so WorldToClip's fourth row minus TranslatedWorldToClip's is PreViewTranslation times the latter's first
+// three rows; solved by least squares, the camera is -PreViewTranslation. `rows_error`: how far WorldToClip's first
+// three rows are from TranslatedWorldToClip's (relative; ~0 when the member really is WorldToClip), `residual`: of the
+// solve.
+void SolveCamera(const TaaConstants& c, float camera[3], double* rows_error, double* residual) {
+  const float* const t = c.translated_world_to_clip;
+  const float* const w = c.world_to_clip;
+  double scale = 1e-12, diff = 0;
+  for (int k = 0; k < 12; ++k) {
+    scale = (std::max)(scale, std::fabs(static_cast<double>(t[k])));
+    diff = (std::max)(diff, std::fabs(static_cast<double>(w[k]) - t[k]));
+  }
+  *rows_error = diff / scale;
+  double m[3][3] = {}, rhs[3] = {}, b[4];
+  for (int k = 0; k < 4; ++k) b[k] = static_cast<double>(w[12 + k]) - t[12 + k];
+  for (int r = 0; r < 3; ++r) {
+    for (int s = 0; s < 3; ++s)
+      for (int k = 0; k < 4; ++k) m[r][s] += static_cast<double>(t[r * 4 + k]) * t[s * 4 + k];
+    for (int k = 0; k < 4; ++k) rhs[r] += static_cast<double>(t[r * 4 + k]) * b[k];
+  }
+  const double det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+                     m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                     m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+  double p[3] = {};
+  if (std::fabs(det) > 1e-30) {
+    for (int i = 0; i < 3; ++i) {  // Cramer's rule
+      double mi[3][3];
+      for (int r = 0; r < 3; ++r)
+        for (int s = 0; s < 3; ++s) mi[r][s] = s == i ? rhs[r] : m[r][s];
+      p[i] = (mi[0][0] * (mi[1][1] * mi[2][2] - mi[1][2] * mi[2][1]) -
+              mi[0][1] * (mi[1][0] * mi[2][2] - mi[1][2] * mi[2][0]) +
+              mi[0][2] * (mi[1][0] * mi[2][1] - mi[1][1] * mi[2][0])) /
+             det;
+    }
+  }
+  double res = 0;
+  for (int k = 0; k < 4; ++k) {
+    const double fit = p[0] * t[k] + p[1] * t[4 + k] + p[2] * t[8 + k];
+    res = (std::max)(res, std::fabs(fit - b[k]));
+  }
+  *residual = res;
+  for (int i = 0; i < 3; ++i) camera[i] = static_cast<float>(-p[i]);
+}
+
+// Path tracing, stage 0b: pt_primary.hlsl into g_pt_texture for this frame (in the TAA's command list, before DLSS;
+// the game's compute state is the caller's to put back). False, with the reason, when there is no acceleration structure
+// of this frame or the pass cannot be created.
+bool RunPrimaryRays(command_list* cmd, resource depth, format depth_format, uint32_t in_width, uint32_t in_height,
+                    uint32_t render_width, uint32_t render_height, const TaaConstants& c, std::string* why) {
+  device* const dev = cmd->get_device();
+  const uint64_t tlas = g_tlas_va.load();
+  if (tlas == 0 || g_tlas_frame.load() != g_frame.load()) {
+    *why = "no top-level acceleration structure built this frame";
+    return false;
+  }
+  if (g_pt_failed) {
+    *why = "the pass could not be created";
+    return false;
+  }
+  if (g_pt_pipeline == 0) {
+    const pipeline_layout_param params[] = {
+        constant_range{0, 0, 0, sizeof(PtConstants) / 4, shader_stage::compute},
+        descriptor_range{0, 0, 0, 1, shader_stage::compute, 1, descriptor_type::acceleration_structure},
+        descriptor_range{0, 1, 0, 1, shader_stage::compute, 1, descriptor_type::texture_shader_resource_view},
+        descriptor_range{0, 0, 0, 1, shader_stage::compute, 1, descriptor_type::texture_unordered_access_view},
+    };
+    shader_desc cs = {};
+    cs.code = kPtPrimaryCs;
+    cs.code_size = sizeof(kPtPrimaryCs);
+    const pipeline_subobject subobject = {pipeline_subobject_type::compute_shader, 1, &cs};
+    if (!dev->create_pipeline_layout(4, params, &g_pt_layout) ||
+        !dev->create_pipeline(g_pt_layout, 1, &subobject, &g_pt_pipeline)) {
+      g_pt_pipeline = {0};
+      g_pt_failed = true;
+      *why = "the pass could not be created";
+      return false;
+    }
+  }
+  if (g_pt_texture != 0) {
+    const resource_desc d = dev->get_resource_desc(g_pt_texture);
+    if (d.texture.width != in_width || d.texture.height != in_height) Retire(&g_pt_texture, &g_pt_uav);
+  }
+  if (g_pt_texture == 0 && !CreateTexture(dev, in_width, in_height, format::r32g32_float,
+                                          "Persona3ReloadDLSS primary rays", &g_pt_texture, &g_pt_uav)) {
+    *why = "its texture could not be created";
+    return false;
+  }
+  const resource_view depth_view = GameView(dev, depth, depth_format);
+  if (depth_view == 0) {
+    *why = "no view of the depth";
+    return false;
+  }
+  PtConstants k = {};
+  if (!Invert4x4(c.translated_world_to_clip, k.clip_to_translated_world)) {
+    *why = "TranslatedWorldToClip is singular";
+    return false;
+  }
+  std::memcpy(k.translated_world_to_clip, c.translated_world_to_clip, sizeof(k.translated_world_to_clip));
+  double rows_error = 0, residual = 0;
+  SolveCamera(c, k.camera_world, &rows_error, &residual);
+  k.size[0] = render_width;
+  k.size[1] = render_height;
+  char text[320];
+  std::snprintf(text, sizeof(text),
+                "Development: primary rays, frame %llu: WorldToClip's first rows off by %.2g (relative), camera at "
+                "(%.2f, %.2f, %.2f), solve residual %.2g, top level %llx with %u instances.",
+                static_cast<unsigned long long>(g_frame.load()), rows_error, k.camera_world[0], k.camera_world[1],
+                k.camera_world[2], residual, static_cast<unsigned long long>(tlas), g_tlas_instances.load());
+  Log(reshade::log::level::info, text);
+
+  const resource_view as_view = {tlas};
+  cmd->barrier(g_pt_texture, resource_usage::shader_resource, resource_usage::unordered_access);
+  cmd->bind_pipeline(pipeline_stage::all_compute, g_pt_pipeline);
+  cmd->push_constants(shader_stage::compute, g_pt_layout, 0, 0, sizeof(k) / 4, &k);
+  cmd->push_descriptors(shader_stage::compute, g_pt_layout, 1,
+                        descriptor_table_update{{}, 0, 0, 1, descriptor_type::acceleration_structure, &as_view});
+  cmd->push_descriptors(shader_stage::compute, g_pt_layout, 2,
+                        descriptor_table_update{{}, 0, 0, 1, descriptor_type::texture_shader_resource_view, &depth_view});
+  cmd->push_descriptors(shader_stage::compute, g_pt_layout, 3,
+                        descriptor_table_update{{}, 0, 0, 1, descriptor_type::texture_unordered_access_view, &g_pt_uav});
+  cmd->dispatch((render_width + 7) / 8, (render_height + 7) / 8, 1);
+  cmd->barrier(g_pt_texture, resource_usage::unordered_access, resource_usage::shader_resource);
+  return true;
+}
+
 void OnDestroyResource(device* dev, resource res) {
   ForgetNoiseTexture(res);
+  if (g_config.dev_dumps && dev->get_api() == device_api::d3d12 && res != 0 &&
+      dev->get_resource_desc(res).type == resource_type::buffer) {
+    if (const uint64_t va = reinterpret_cast<ID3D12Resource*>(res.handle)->GetGPUVirtualAddress(); va != 0) {
+      std::unique_lock lock(g_va_mutex);
+      if (const auto it = g_va_buffers.find(va); it != g_va_buffers.end() && it->second.res == res)
+        g_va_buffers.erase(it);
+    }
+  }
   for (GBufferTexture& g : g_gbuffer) {
     uint64_t handle = res.handle;
     g.handle.compare_exchange_strong(handle, 0);
@@ -2925,6 +3213,19 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
       g_reset = true;
       return false;
     }
+  }
+
+  // Path tracing, stage 0b (development): on request, primary rays against the game's own acceleration structure,
+  // dumped beside the game's depth.
+  if (g_config.dev_dumps && g_pt_requests.load() > 0) {
+    std::string pt_why;
+    if (RunPrimaryRays(cmd_list, depth, depth_format, in_width, in_height, render_width, render_height, c, &pt_why)) {
+      DevTextureCopy(cmd_list, g_pt_texture, resource_usage::shader_resource, g_frame.load(), "ptprimary");
+      g_pt_requests = 0;
+    } else if (--g_pt_requests == 0) {
+      Log(reshade::log::level::warning, "Development: primary rays not run: " + pt_why + ".");
+    }
+    RestoreState(cmd_list, data);
   }
 
   const uint64_t frame = g_frame.load();
@@ -3335,7 +3636,21 @@ void StartNvidia(ID3D12Device* device) {
 }
 
 void OnInitDevice(device* dev) {
-  if (dev->get_api() == device_api::d3d12 && g_device == nullptr) g_device = dev;
+  if (dev->get_api() != device_api::d3d12 || g_device != nullptr) return;
+  g_device = dev;
+  // Path tracing, stage 0 (development): every D3D12 state object the game creates, natively (rt_capture.cpp).
+  if (g_config.dev_dumps) {
+    const bool hooked = p3rdlss::rtcapture::Install(reinterpret_cast<void*>(dev->get_native()), [](const std::string& text) {
+      std::lock_guard lock(g_dev_mutex);
+      if (FILE* const f = DevOpen(g_dev_dir / L"state_objects.txt", L"ab")) {
+        std::fwrite(text.data(), 1, text.size(), f);
+        std::fclose(f);
+      }
+    });
+    Log(hooked ? reshade::log::level::info : reshade::log::level::warning,
+        hooked ? "Development: recording the game's state objects (dev\\state_objects.txt)."
+               : "Development: could not hook CreateStateObject.");
+  }
 }
 
 void OnInitSwapchain(swapchain* sc, bool) {
@@ -3355,6 +3670,7 @@ std::string DlssStatus() {
 
 void OnDestroyDevice(device* dev) {
   if (dev != g_device) return;
+  p3rdlss::rtcapture::Uninstall();
   // NGX starts within a second or two; ReShade may unload the add-on right after this.
   if (g_nvidia_thread.joinable()) g_nvidia_thread.join();
   if (int32_t* const samples = g_taa_samples.exchange(nullptr)) samples[1] = samples[0];
@@ -3388,6 +3704,11 @@ void OnDestroyDevice(device* dev) {
   if (g_rr_layout != 0) dev->destroy_pipeline_layout(g_rr_layout);
   g_rr_pipeline = {0};
   g_rr_layout = {0};
+  Retire(&g_pt_texture, &g_pt_uav);
+  if (g_pt_pipeline != 0) dev->destroy_pipeline(g_pt_pipeline);
+  if (g_pt_layout != 0) dev->destroy_pipeline_layout(g_pt_layout);
+  g_pt_pipeline = {0};
+  g_pt_layout = {0};
   for (const Retired& r : g_retired) {
     if (r.view != 0) dev->destroy_resource_view(r.view);
     if (r.res != 0) dev->destroy_resource(r.res);
@@ -4080,6 +4401,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
       reshade::register_overlay(nullptr, OnOverlay);
       break;
     case DLL_PROCESS_DETACH:
+      p3rdlss::rtcapture::Uninstall();  // never leave the device's vtable pointing into an unloaded add-on
       // A device the game never released leaves the finished NVIDIA thread unjoined.
       if (g_nvidia_thread.joinable()) g_nvidia_thread.detach();
       reshade::unregister_addon(module);
