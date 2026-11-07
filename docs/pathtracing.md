@@ -59,10 +59,24 @@ Stage 0 decides.
   identifier, 96 bytes of local root arguments), probably material and shadow slots for about 524 geometries; the
   reflections' gather table 1048 records of 64 bytes; 2 miss records. The top level is built every frame from 361
   instances; its GPU address is what our shaders bind.
-- Next in stage 0: capture the collections' and combined pipelines' sub-objects natively (hit group export names,
-  local root signatures, associations); look GPU addresses up in the buffers we track to dump the tables and the
-  instances; check whether the game's identifiers work in a pipeline of ours that includes the same collections; and
-  the primary-ray test (0b).
+- Captured natively (`src/rt_capture.cpp`, a hook of `ID3D12Device5::CreateStateObject` in the native device's vtable;
+  `dev\state_objects.txt`, 260 state objects by the mall): a material collection is a DXIL library exporting
+  `CHS_<hash>` and `AHS_<hash>` (renamed from `MaterialCHS`, `MaterialAHS`), the 64-byte shader config, the hit group
+  `HitGroup_<hash>`, recursion 1, state object flags 0x4 (additions allowed), the shared global root signature and its
+  own local root signature associated with both shaders. Ray generation collections likewise (`RayGen_<hash>`, with a
+  local root signature of their own). The combined pipelines hold only existing collections plus the same configs:
+  3 to 224 collections; all allow additions, and the main material pipeline of the frame was not among those created,
+  so the game grows it with `ID3D12Device7::AddToStateObject` (not hooked yet).
+- The identifier test (trace of frame 10935): two of the game's pipelines rebuilt from their records, once as exact
+  copies and once with a ray generation library of ours (`pt_test.hlsl`) added: every shader identifier identical
+  (3 of 3, 8 of 8), ours present. So identifiers belong to the collections' exports: the game's own hit group tables
+  work in a pipeline of ours that includes the same collections. Route A it is.
+- 0b passed: one ray per pixel from the camera with `RayQuery` against the frame's top-level structure (352
+  instances), its hit turned into device depth through the game's jittered view, against the game's depth: every
+  pixel hit by both, median relative difference 0.0001%, 96.8% within 1%. The rest: alpha-tested leaves (forced
+  opaque in this test) and see-through surfaces that are in the ray tracing scene but not in the depth buffer (the
+  fountain's water, shop window glass). The camera: View's WorldToClip at offset 64 has exactly TranslatedWorldToClip's
+  first rows, and its fourth gives the camera (residual 1e-14).
 
 ## Rendering, once the crux is solved
 
@@ -86,7 +100,11 @@ Stage 0 decides.
      difference under 1% where both hit).
    - c. The light buffer found in the reflection pass's bindings. Check: its decoded positions and colors match the
      scene's lights (the shadowed lights' screen rectangles in the traces).
-1. Direct light from all lights with ray-traced shadows, then with ReSTIR DI. Check: a debug view of it against the
+1. First, the game's materials at secondary hits: `AddToStateObject` recorded too; our own pipeline from the game's
+   material collections plus our ray generation and miss shaders; the payload's packing decoded from the material
+   shaders; a debug view of the base color the game's hit shaders return for a primary ray. Check: it matches the
+   G-buffer's base color on opaque surfaces. Then direct light from all lights with ray-traced shadows, then with
+   ReSTIR DI. Check: a debug view of it against the
    game's own lighting on static surfaces (similar brightness where both shadow alike), shown to the user.
 2. One bounce with ReSTIR GI. Check: added light within 10% of the brute-force reference of 2026-11-07
    (`captures/shots/2026-11-07-gi-reference`).
