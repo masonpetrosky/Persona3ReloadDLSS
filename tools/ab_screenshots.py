@@ -35,7 +35,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIN64 = r"C:\Program Files (x86)\Steam\steamapps\common\P3R\P3R\Binaries\Win64"
-PRESENTMON = os.path.join(ROOT, "..", "..", "Tools", "PresentMon", "2.5.1", "PresentMon-2.5.1-x64.exe")
+PRESENTMON = os.path.join(ROOT, "..", "..", "Tools", "PresentMon", "2.6.1", "PresentMon-2.6.1-x64.exe")
 SESSION = "P3RDLSSShots"
 VK_F9, VK_NEXT = 0x78, 0x22  # F9 (the add-on's toggle), Page Down (ReShade's screenshot key in ReShade.ini)
 INPUT_KEYBOARD, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 1, 0x0001, 0x0002
