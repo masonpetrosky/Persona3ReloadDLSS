@@ -1,4 +1,4 @@
-# Starts Persona 3 Reload under RenderDoc 1.46 for frame captures and waits for the game to exit.
+# Starts Persona 3 Reload under RenderDoc 1.47 for frame captures and waits for the game to exit.
 # For the session only, the D3D layers in the game folder are switched off (ReShade as dxgi.dll, a d3d12.dll proxy
 # such as SCSKiller's recorder), so the captures show the game's own rendering, and a steam_appid.txt lets the game
 # start outside Steam. All of it is undone when the game exits, or with -Restore after a crash of this script; the
@@ -14,10 +14,10 @@ $ErrorActionPreference = 'Stop'
 
 $game = 'C:\Program Files (x86)\Steam\steamapps\common\P3R'
 $win64 = Join-Path $game 'P3R\Binaries\Win64'
-# RenderDoc 1.46: by default the shared copy in the Tools folder beside the Projects folder that holds this
+# RenderDoc 1.47: by default the shared copy in the Tools folder beside the Projects folder that holds this
 # repository (override with RENDERDOC_DIR).
 $tools = Join-Path $PSScriptRoot '..\..\..\Tools'
-$rd = Join-Path ($env:RENDERDOC_DIR ?? (Join-Path $tools 'RenderDoc\RenderDoc_1.46_64')) 'renderdoccmd.exe'
+$rd = Join-Path ($env:RENDERDOC_DIR ?? (Join-Path $tools 'RenderDoc\RenderDoc_1.47_64')) 'renderdoccmd.exe'
 $captures = Join-Path $PSScriptRoot '..\captures'
 New-Item -ItemType Directory -Force $captures | Out-Null
 $captures = (Resolve-Path $captures).Path
