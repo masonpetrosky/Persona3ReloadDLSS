@@ -10,8 +10,8 @@ or without the Persona 3 Reload DLSS add-on and does not change RenoDX.
 
 Requirements
 ------------
-- Persona 3 Reload on Steam (tested with Steam build 22672075 in November 2026).
-- ReShade 6.8 or newer *with full add-on support* (https://reshade.me), installed for P3R.exe in P3R\Binaries\Win64
+- Persona 3 Reload on Steam (tested with Steam build 22672075 in December 2026).
+- ReShade 6.9.1 *with full add-on support* (https://reshade.me), installed for P3R.exe in P3R\Binaries\Win64
   with DirectX 10/11/12, and the HDR mod it is for (RenoDX).
 
 Installing

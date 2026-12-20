@@ -22,6 +22,16 @@ $ini = Join-Path $Win64 'Persona3ReloadDLSS.ini'
 $data = Join-Path $Win64 'Persona3ReloadDLSS'
 $dll = Join-Path $data 'nvngx_dlss.dll'
 $rrDll = Join-Path $data 'nvngx_dlssd.dll'
+if (-not $Uninstall) {
+  & "$PSScriptRoot\check_runtime.ps1" -Win64 $Win64
+  $build = Join-Path $root 'build\Persona3ReloadDLSS.addon64'
+  $dlssBuild = if ($Dev) { 'dev' } else { 'rel' }
+  $source = Join-Path $root "third_party\dlss\bin\$dlssBuild\nvngx_dlss.dll"
+  $rrSource = Join-Path $root 'third_party\dlss\bin\rel\nvngx_dlssd.dll'
+  foreach ($file in $build, $source, $rrSource, (Join-Path $root 'package\Persona3ReloadDLSS.ini')) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "$file is missing. Run build.ps1 first." }
+  }
+}
 
 # Copies what is about to change, and a listing of the folder, into a fresh backup folder.
 $backup = Join-Path $root "..\..\Backups\Persona3Reload\$(Get-Date -Format 'yyyy-MM-dd')-before-dlss-$(Get-Date -Format 'HHmmss')"
@@ -41,19 +51,9 @@ if ($Uninstall) {
   return
 }
 
-if ((Get-Item (Join-Path $Win64 'dxgi.dll') -ErrorAction SilentlyContinue).VersionInfo.ProductName -ne 'ReShade') {
-  throw "ReShade (dxgi.dll) is not installed in $Win64."
-}
-$build = Join-Path $root 'build\Persona3ReloadDLSS.addon64'
-$dlssBuild = if ($Dev) { 'dev' } else { 'rel' }
-$source = Join-Path $root "third_party\dlss\bin\$dlssBuild\nvngx_dlss.dll"
-$rrSource = Join-Path $root 'third_party\dlss\bin\rel\nvngx_dlssd.dll'
-foreach ($file in $build, $source) {
-  if (-not (Test-Path $file)) { throw "$file is missing; run build.ps1 first." }
-}
 New-Item -ItemType Directory -Force $data | Out-Null
 Copy-Item $build $addon -Force
 Copy-Item $source $dll -Force
-if (Test-Path $rrSource) { Copy-Item $rrSource $rrDll -Force }
+Copy-Item $rrSource $rrDll -Force
 if (-not (Test-Path $ini)) { Copy-Item (Join-Path $root 'package\Persona3ReloadDLSS.ini') $ini }
 Write-Host "Installed into $Win64 (DLSS DLL: $dlssBuild)."

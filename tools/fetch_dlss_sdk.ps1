@@ -1,13 +1,14 @@
 # Downloads the parts of NVIDIA's DLSS SDK that the add-on builds against into third_party\dlss.
 # The SDK stays under NVIDIA's license (third_party\dlss\LICENSE.txt) and is not committed to this repo.
 param(
-  [string]$Version = 'v310.9.1',
+  [string]$Version = 'v310.9.16',
   [string]$Destination = (Join-Path $PSScriptRoot '..\third_party\dlss')
 )
 $ErrorActionPreference = 'Stop'
 
 $dst = [System.IO.Path]::GetFullPath($Destination)
-$base = "https://raw.githubusercontent.com/NVIDIA/DLSS/$Version"
+$revision = if ($Version -eq 'v310.9.16') { '9981c6350dc58c0ce21f024fd65e31e851c31689' } else { $Version }
+$base = "https://raw.githubusercontent.com/NVIDIA/DLSS/$revision"
 # Complete include closure for the D3D12 super resolution and ray reconstruction helpers at the pinned SDK version.
 # No GitHub CLI or login is needed.
 $headers = @(
@@ -30,6 +31,16 @@ foreach ($src in $files.Keys) {
   $out = Join-Path $dst $files[$src]
   New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
   Invoke-WebRequest -Uri ("$base/" + ($src -replace ' ', '%20')) -OutFile $out -UseBasicParsing
+}
+foreach ($name in 'nvngx_dlss.dll','nvngx_dlssd.dll') {
+  $dll = Join-Path $dst "bin/rel/$name"
+  $signature = Get-AuthenticodeSignature -LiteralPath $dll
+  if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'NVIDIA Corporation') {
+    throw "Invalid NVIDIA release signature on $name"
+  }
+  if ((Get-Item -LiteralPath $dll).VersionInfo.FileVersionRaw -ne [version]($Version.TrimStart('v') + '.0')) {
+    throw "Unexpected $name file version for $Version"
+  }
 }
 Set-Content -Path (Join-Path $dst 'VERSION') -Value $Version
 Get-ChildItem $dst -Recurse -File | Select-Object @{n = 'File'; e = { $_.FullName.Substring((Resolve-Path $dst).Path.Length + 1) } }, Length

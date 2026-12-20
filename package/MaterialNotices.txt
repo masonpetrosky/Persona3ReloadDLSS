@@ -1,0 +1,14 @@
+The optional material lookup uses unmodified header sources from
+
+RenoDX (MIT), copyright 2025 Carlos Lopez Jr.
+https://github.com/marat569/renodx/tree/6451b51f7aa0557ad564d25e6db29eab3f2b5757
+See RenoDX-LICENSE.txt. The HDR add-on is a separate download.
+
+gtl (Apache License 2.0), copyright 2019-2022 Gregory Popovitch.
+https://github.com/greg7mdp/gtl/tree/51eb683658378d67086d8fc04d5fd162a0ae30c5
+Includes work from Abseil, copyright 2018 The Abseil Authors.
+See gtl-LICENSE.txt.
+
+gtl's phmap_utils.hpp also includes work by Daniel James,
+copyright 2005-2014, under the Boost Software License 1.0.
+See BSL-1.0.txt.

@@ -166,8 +166,9 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   float sharpness = 0;
   NVSDK_NGX_Parameter* caps = nullptr;
   if (NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_GetCapabilityParameters(&caps)) && caps != nullptr) {
-    if (NVSDK_NGX_FAILED(NGX_DLSS_GET_OPTIMAL_SETTINGS(caps, width, height, mode.value, &optimal_w, &optimal_h,
-                                                       &max_w, &max_h, &min_w, &min_h, &sharpness)))
+    const auto query = ray_reconstruction ? NGX_DLSSD_GET_OPTIMAL_SETTINGS : NGX_DLSS_GET_OPTIMAL_SETTINGS;
+    if (NVSDK_NGX_FAILED(query(caps, width, height, mode.value, &optimal_w, &optimal_h, &max_w, &max_h,
+                               &min_w, &min_h, &sharpness)))
       max_w = 0;
     NVSDK_NGX_D3D12_DestroyParameters(caps);
   }
@@ -176,6 +177,16 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   max_h = (std::clamp)(render_height, (std::min)(min_h, height), height);
   min_w = (std::min)(min_w, max_w);
   min_h = (std::min)(min_h, max_h);
+  if (ray_reconstruction) {
+    // Unreal rounds view sizes and may land a pixel below the nominal mode. Request the
+    // real fixed extent or creation will loop forever on a size that accepts() cannot use.
+    if (!hdr || !render_width || !render_height || render_width > width || render_height > height) {
+      status_ = "Ray Reconstruction requires a valid linear HDR render view";
+      return false;
+    }
+    min_w = max_w = render_width;
+    min_h = max_h = render_height;
+  }
 
   // Motion vectors at render resolution without jitter, reverse-Z depth; HDR: linear color.
   int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
@@ -249,6 +260,10 @@ void Dlss::ReleaseFeature() {
 bool Dlss::Evaluate(ID3D12GraphicsCommandList* cmd, const DlssInputs& in) {
   if (feature_ == nullptr) return false;
   if (ray_reconstruction_) {
+    if (!accepts(in.width, in.height) || !in.color || !in.output || !in.depth || !in.motion) {
+      status_ = "Ray Reconstruction input size changed or required input missing";
+      return false;
+    }
     if (in.diffuse_albedo == nullptr || in.specular_albedo == nullptr || in.normals_roughness == nullptr) {
       status_ = "DLSS Ray Reconstruction evaluation without its guides";
       return false;

@@ -70,6 +70,8 @@ class Dlss {
   int feature_preset() const { return preset_; }
   // Whether evaluations may pass this render size.
   bool accepts(uint32_t width, uint32_t height) const {
+    // RR does not support dynamic input sizes (integration guide 3.3).
+    if (ray_reconstruction_) return width == max_width_ && height == max_height_;
     return width >= min_width_ && height >= min_height_ && width <= max_width_ && height <= max_height_;
   }
   bool feature_auto_exposure() const { return auto_exposure_; }

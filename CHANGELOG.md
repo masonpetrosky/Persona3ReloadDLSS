@@ -1,30 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.2 release candidate
 
-- Ray-traced shadows (`RayTracedShadows`, off by default): the game keeps Unreal's ray tracing on (its reflections use
-  it in places such as Paulownia Mall) but its ray-traced shadows off. On, the shadows come from ray tracing instead of
-  shadow maps: sharper and more defined, the characters' most of all, at about 1.5 ms a frame at Performance.
-- Ray-traced AO (`RayTracedAO`, off by default): ambient occlusion from the game's ray tracing instead of SSAO. The
-  game's own ray-traced AO breaks its characters (near-black bodies, glowing rims): its character pass divides their
-  color by the square root of the AO, which only holds for SSAO's range, and the ray-traced AO reaches 0. The add-on
-  corrects the AO texture right before the game uses it: the characters (and other movable objects) keep
-  `RayTracedAOCharacters` of the occlusion (0.35 by default, about SSAO's strength on them; 0.5 at most), and the
-  original goes back for the denoiser's next frame. About 0.8 ms a frame at Performance in Paulownia Mall.
-- Ray-traced GI (`RayTracedGI`, off by default): global illumination from the game's ray tracing by final gather,
-  at about 2.2 ms a frame at Performance (brute force costs 5.6 ms and looked no better). The game's own ray-traced GI
-  made the characters glow: under it its composite takes the AO from another texture, which went through the same
-  character pass division; the add-on's AO correction now runs there too, and the characters keep all of the GI.
-- Ray-traced translucency (`RayTracedTranslucency`, off by default): glass and other see-through surfaces from the
-  game's ray tracing, at about 0.6 ms a frame.
-- DLSS Ray Reconstruction (`RayReconstruction`, off by default): DLSS's denoising upscaler in place of its super
-  resolution, fed with guide buffers the add-on makes from the game's G-buffer (diffuse and specular albedo, normals
-  and roughness). While it runs, Unreal's own denoisers of the ray-traced shadows, AO and reflections are off, as it
-  takes their raw signal. Those denoisers flicker on foliage and floors; on the potted trees in Paulownia Mall Ray
-  Reconstruction leaves about a third of that flicker, at about the same cost (9.10 against 9.25 ms a frame at
-  Performance). It only changes something with the ray-traced settings on. The ray-traced GI keeps Unreal's
-  denoiser: without it Unreal traces the GI at full resolution instead of half, 3.2 ms more for no visible
-  difference. The zip includes NVIDIA's `nvngx_dlssd.dll`.
+- Added an Enhanced package with both add-ons, DLSS Quality, Reflex, ray-traced shadows, ambient occlusion and Ray Reconstruction. The two standalone archives retain their previous defaults.
+- Updated ReShade to 6.9.1 with full add-on support and NVIDIA DLSS to 310.9.16. Packages verify the signed release runtimes. ReShade and the optional HDR add-on are separate downloads.
+- Limited the added ray-tracing features to shadows and AO. Unreal still controls its existing reflections. Kept experimental lighting and diagnostic controls out of the public interface.
+- Fixed character AO restoration across auxiliary views. Shadows and AO work with or without DLSS on supported material layouts.
+- Fixed the full-resolution material lookup with RenoDX UE Extended 0.2026.1212.1000. If an unknown build promotes the material textures, the add-on pauses RR and ray-traced AO for those sizes and preserves the user's choices.
+- Pass the active render dimensions, unjittered camera projection, world-space view transform, motion, material guides and measured frame interval to Ray Reconstruction. Avoid rebuilding a feature for intermediate sizes when switching modes. Added an independent capture verifier in `tools/check_rr_inputs.py`.
 
 ## 0.1.1 (2026-11-03)
 

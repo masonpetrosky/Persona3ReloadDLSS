@@ -53,12 +53,21 @@ set_source_files_properties(${CMAKE_BINARY_DIR}/version.rc PROPERTIES OBJECT_DEP
                             ${CMAKE_SOURCE_DIR}/src/stbn_64x64x64.bin)
 
 add_library(Persona3ReloadDLSS SHARED src/addon.cpp src/console_variables.cpp src/descriptors.cpp src/dlss.cpp
-            src/reflex.cpp src/rt_capture.cpp ${CMAKE_BINARY_DIR}/version.rc ${SHADER_HEADERS})
+            src/reflex.cpp src/rt_capture.cpp src/hdr_materials.cpp ${CMAKE_BINARY_DIR}/version.rc ${SHADER_HEADERS})
 target_include_directories(Persona3ReloadDLSS PRIVATE src third_party/imgui ${SHADER_DIR})
-target_include_directories(Persona3ReloadDLSS SYSTEM PRIVATE ${DLSS_SDK_DIR}/include ${NVAPI_DIR})
+# UE Extended's resource helper includes <include/reshade.hpp>. Use this add-on's
+# own ReShade headers everywhere, including the read-only HDR texture lookup.
+set(HDR_DEPS ${CMAKE_SOURCE_DIR}/third_party/reno_bridge)
+file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/hdr/include/reshade.hpp" CONTENT "#include <reshade.hpp>\n")
+target_include_directories(Persona3ReloadDLSS SYSTEM PRIVATE ${DLSS_SDK_DIR}/include ${NVAPI_DIR}
+                           ${HDR_DEPS}/renodx ${HDR_DEPS}/gtl/include ${CMAKE_BINARY_DIR}/hdr)
 target_link_libraries(Persona3ReloadDLSS PRIVATE reshade_utils ${DLSS_SDK_DIR}/lib/nvsdk_ngx_s.lib
-                      ${NVAPI_DIR}/amd64/nvapi64.lib d3d12 dxgi dxguid)
+                      ${NVAPI_DIR}/amd64/nvapi64.lib d3d12 dxgi dxguid crypt32)
 set_target_properties(Persona3ReloadDLSS PROPERTIES SUFFIX ".addon64")
+option(P3R_DEVELOPER "Enable renderer diagnostics and capture tools for local experiments" OFF)
+if(P3R_DEVELOPER)
+  target_compile_definitions(Persona3ReloadDLSS PRIVATE P3R_DEVELOPER=1)
+endif()
 
 # The HUD fix (docs/plan.md, "HUD fix"), a separate add-on. Its pixel shaders go into pipelines with the game's DXIL
 # vertex shaders, so they are DXIL too, from the Windows SDK's dxc (which signs them with the SDK's dxil.dll):

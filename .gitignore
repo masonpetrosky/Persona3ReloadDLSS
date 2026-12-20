@@ -9,3 +9,4 @@ __pycache__/
 third_party/dlss/
 third_party/nvapi/
 third_party/streamline/
+third_party/reno_bridge/

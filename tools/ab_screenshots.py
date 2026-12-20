@@ -318,4 +318,5 @@ def main():
         sys.exit("Expected %d new screenshots, found %d." % (len(labels), len(new)))
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -3,6 +3,62 @@
 Goal: NVIDIA DLSS in place of Persona 3 Reload's TAA, first as DLAA at native resolution, then as upscaling. A
 ReShade add-on, free and open source (MIT), built like [EldenRingDLSS](https://github.com/masonpetrosky/EldenRingDLSS).
 
+## 0.1.2 candidate, December 2026
+
+This section supersedes the experiments below for the packaged builds. The Enhanced ZIP uses
+Quality, Reflex, shadows, AO at 0.35 character share and Ray Reconstruction (RR). Standalone
+archives preserve their defaults. FPS can go above 120 with a user cap. The HUD fix remains
+independent. ReShade 6.9.1 full and RenoDX UE Extended are separate downloads. The render
+path for shadows and AO is Unreal's. Only development experiments issue custom rays here.
+Use ReShade's API 21 events, GPU addresses and dispatch helpers for those experiments.
+
+### Check RR before judging the picture
+
+Build with `-Developer`, use a disposable INI with `DevDumps=1`, enable RR and get in game.
+Request two frames by writing 2 to `Persona3ReloadDLSS/dev/dump.txt` beside the add-on.
+After the readbacks finish run `python tools/check_rr_inputs.py <path-to-dev/frames>` with
+NumPy. Use a fresh directory per session. Discard or keep the game captures locally.
+Check the log for zero failed evaluations and missed AO restores. Capture timings separately
+without readbacks or diagnostic callbacks.
+
+In the Paulownia Mall test at 3840×2160 with HDR, four native frames and two each at
+Quality and Performance passed across 44,697,600 input pixels. The verifier independently reconstructs motion, linear
+albedos, normals, roughness and the unjittered camera. It also rejects the gray materials
+seen with the broken native-resolution path. The check does not evaluate the model's output
+or prove the absence of artifacts. Unreal's own reflections are present in this scene. A
+separate trustworthy specular hit distance or reflection motion vector is still missing.
+Do not fabricate one from camera depth.
+
+### HDR interop and regression test
+
+RenoDX UE Extended 0.2026.1212.1000 promotes output-sized BGRA material buffers. The original
+bindings can then point at unwritten data, even though the texture dimensions and formats are
+right. Disabling that promotion recovered the guides but clipped highlights to about 203 nits.
+The bridge instead reads the live FP16 copies and the same highlights reach about 740 nits.
+The exact build hash, release container ABI, runtime resource descriptors and shared handler
+are checked. Never remove the guard to add support for another build. Recheck the headers and
+test the actual guide data first. Keep the renodx-ue-extended.addon64 filename.
+
+For the recovery test, use `TestUnknownHdr=1` with `DevDumps=1` in the diagnostic build. At
+the default upgrade, Quality should run RR and RT AO. DLAA should return AO and denoisers
+to Unreal and use the regular DLAA model. The 4K test switched four times each way. The log
+showed four native features and five Quality RR features including initial creation. No missed
+restores, failed evaluations or extra starts of Quality SR. If matching by ratio or all sizes
+is forced in the HDR add-on, the guard covers smaller inputs too. No INI override is persisted.
+
+### Extracted package check
+
+The Enhanced 0.1.2 candidate was tested with the release DLLs on a 5070 Ti at 3840×2160,
+ReShade 6.9.1, Steam build 22672075, 203 nit game and UI white and a 1000 nit peak.
+With a personal 237 FPS cap, two 11-second PresentMon samples in the mall averaged 42.3
+and 42.4 FPS at native DLAA, 77.8 and 79.9 FPS at Quality. Lateral movement ran at 80.8
+FPS over 16 seconds with 14.84 ms p99 displayed intervals. The worst displayed interval
+during eight F9 switches was 56.62 ms. The Quality run logged one feature creation,
+9,000 successful DLSS frames, 7,261 AO corrections and as many restores at the last
+checkpoint. The native run logged 3,000 frames and 2,031 matching corrections and
+restores. Both logged zero failed evaluations and missed restores. These measurements
+cover one area on one machine. They do not establish combat or cutscene stability.
+
 ## Why a new mod (survey of 2026-10-22)
 
 - No DLSS, DLAA, FSR or XeSS mod for the game on Nexus (67 mods) or GameBanana.

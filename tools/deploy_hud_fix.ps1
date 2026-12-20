@@ -13,6 +13,11 @@ if (-not (Test-Path (Join-Path $Win64 'P3R.exe'))) { throw "P3R.exe is not in $W
 if (Get-Process P3R -ErrorAction SilentlyContinue) { throw 'Persona 3 Reload is running; close it first.' }
 $addon = Join-Path $Win64 'Persona3ReloadHudFix.addon64'
 $ini = Join-Path $Win64 'Persona3ReloadHudFix.ini'
+if (-not $Uninstall) {
+  & "$PSScriptRoot\check_runtime.ps1" -Win64 $Win64
+  $build = Join-Path $root 'build\Persona3ReloadHudFix.addon64'
+  if (-not (Test-Path -LiteralPath $build -PathType Leaf)) { throw "$build is missing. Run build.ps1 first." }
+}
 
 $backup = Join-Path $root "..\..\Backups\Persona3Reload\$(Get-Date -Format 'yyyy-MM-dd')-before-hudfix-$(Get-Date -Format 'HHmmss')"
 New-Item -ItemType Directory -Force $backup | Out-Null
@@ -30,10 +35,5 @@ if ($Uninstall) {
   return
 }
 
-if ((Get-Item (Join-Path $Win64 'dxgi.dll') -ErrorAction SilentlyContinue).VersionInfo.ProductName -ne 'ReShade') {
-  throw "ReShade (dxgi.dll) is not installed in $Win64."
-}
-$build = Join-Path $root 'build\Persona3ReloadHudFix.addon64'
-if (-not (Test-Path $build)) { throw "$build is missing; run build.ps1 first." }
 Copy-Item $build $addon -Force
 Write-Host "Installed $addon."
