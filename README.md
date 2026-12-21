@@ -15,7 +15,7 @@ the plan and its results in [docs/plan.md](docs/plan.md), the versions in [CHANG
 ### Enhanced 0.1.2 candidate
 
 The local Enhanced build pairs DLSS Quality and Reflex with the HUD fix, ray-traced shadows, AO
-and Ray Reconstruction. The two standalone ZIPs keep their previous defaults. Only the development
+and Ray Reconstruction. The standalone ZIPs keep their original lighting defaults. Only the development
 build exposes experimental lighting. Existing game reflections remain under Unreal's control.
 
 ## How it works
@@ -84,7 +84,7 @@ what the add-on is doing. The add-on logs to `ReShade.log`, prefixed `[P3RDLSS]`
 | `Enabled` | 1 | DLSS in place of the game's TAA |
 | `Mode` | 0 | 0 DLAA (100%), 1 Quality (67%), 2 Balanced (58%), 3 Performance (50%), 4 Ultra Performance (33%): the render scale while DLSS runs (`r.ScreenPercentage`, on the upsampling path); DLSS upscales to the output |
 | `ToggleKey` | 120 (F9) | switches between DLSS and the game's TAA in game (not while Alt, Ctrl or Shift is held) |
-| `Preset` | 0 | 0 = NVIDIA's default per mode (DLSS 310: K for DLAA, Quality and Balanced, M for Performance, L for Ultra Performance); 5 = E, 10 = J, 11 = K, 12 = L, 13 = M for every mode |
+| `Preset` | -1 | SR Auto prefers K on RTX 20 and 30. Otherwise it asks NVIDIA to choose by mode. Set 0 for NVIDIA on all GPUs. Manual options are legacy E (5), J (10), K (11), L (12) and M (13). |
 | `JitterPhases` | 16 | the camera jitter's phases while DLSS runs; 0 keeps the game's. Below 100% the engine multiplies them by 1 / scale², and the game's jitter breaks above 128 phases, so Ultra Performance gets at most 14 (x 9) |
 | `UpsamplingPath` | 1 | while DLSS runs, the engine's temporal upsampling path: Halton jitter over the whole pixel and the texture mip bias below; 0 keeps the game's TAA path (jitter in a disc, mip bias 0) |
 | `MipBias` | -1.0 | the texture mip bias on that path (`r.ViewTextureMipBias.Offset`, the engine's default -0.3): NVIDIA's recommendation for DLAA is -1.0; toward 0 if fine textures shimmer |
@@ -93,9 +93,10 @@ what the add-on is doing. The add-on logs to `ReShade.log`, prefixed `[P3RDLSS]`
 | `GameExposure` | 1 | DLSS gets the game's eye adaptation exposure; 0 lets DLSS estimate one |
 | `SsaoBlueNoise` | 1 | while DLSS runs, SSAO's noise is spatiotemporal blue noise, new every frame, instead of the game's 4x4 tile that steps with the jitter (a fine lattice on skin under DLSS); 0 keeps the game's noise |
 | `RayTracedShadows` | 0 | 1: shadows from the game's own ray tracing (`r.RayTracing.Shadows`, which the game leaves at 0) instead of its shadow maps, with or without DLSS: sharper, more defined shadows. About 1.5 ms a frame in Paulownia Mall at Performance on an RTX 5070 Ti, more at higher render scales; needs a ray tracing card |
-| `RayTracedAO` | 0 | 1: ambient occlusion from the game's own ray tracing (`r.RayTracing.AmbientOcclusion`, which the game leaves at 0) instead of SSAO: deeper in creases and corners, none on open surfaces. Under it the game's toon shading would turn its characters near black with glowing rims (it divides their color by the square root of the AO, which holds for SSAO's range only), so the add-on corrects the AO for them first. About 0.8 ms a frame in Paulownia Mall at Performance on an RTX 5070 Ti; needs a ray tracing card |
+| `RayTracedAO` | 0 | Enables the engine's material-aware ray-traced ambient occlusion. This avoids false occlusion from hidden layers on characters and equipment. Missing material support leaves AO with the game. |
 | `RayTracedAOCharacters` | 0.35 | The share of that occlusion the characters (and the other movable objects, such as benches and shutters) keep, 0 to 0.5: 0.35 is about SSAO's strength on them; past 0.5 their toon shading would brighten their lit parts too much |
-| `RayReconstruction` | 0 | Use the default Ray Reconstruction model with the game's guide buffers. Requires `nvngx_dlssd.dll`. Preset and GameExposure apply only to regular DLSS. |
+| `RayReconstruction` | 0 | Reconstruct shadows, AO and reflections using the game's guides and `nvngx_dlssd.dll`. SR's `Preset` and `GameExposure` apply only when RR is inactive. |
+| `RayReconstructionPreset` | 0 | NVIDIA's default (F in 310.9.16). Set 4 for D, 5 for E or 6 for F. SR and RR have independent preset numbers. |
 
 ## HUD fix (a second add-on)
 

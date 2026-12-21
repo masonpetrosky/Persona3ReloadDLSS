@@ -38,6 +38,7 @@
 #include "console_variables.hpp"
 #include "descriptors.hpp"
 #include "dlss.hpp"
+#include "dlss_models.hpp"
 #include "hdr_materials.hpp"
 #include "reflex.hpp"
 #include "rt_capture.hpp"
@@ -161,7 +162,8 @@ struct __declspec(uuid("6d2f8a41-93c7-4e5b-a0d6-1f4b7c9e2a58")) CmdData {
 
 struct Config {
   std::atomic<bool> enabled{true};
-  int preset = 0;  // 0 = NGX's default, which is preset K for DLAA
+  std::atomic<int> preset{dlss_models::kAuto};
+  std::atomic<int> rr_preset{dlss_models::kSdk};
   int toggle_key = VK_F9;
   // The engine's camera jitter phases (r.TemporalAASamples) while DLSS runs; 0 keeps the game's. The game sets 2 in
   // the places seen so far, too few for DLSS, which wants 8 or more.
@@ -310,6 +312,29 @@ struct EngineVariable {
       for (int i = 0; i < copies; ++i) v[i] = game[i];
   }
 };
+// Unreal uses both TAutoConsoleVariable<int32> (two copies) and FAutoConsoleVariableRef (one).
+// Resolve once, keeping exactly the storage the engine registered for each variable.
+std::string BindEngineInt(const wchar_t* name, EngineVariable<int32_t>& variable, bool boolean = false) {
+  int32_t* v = p3rdlss::FindIntConsoleVariable(name, &variable.detail);
+  int copies = 2;
+  if (v == nullptr) {
+    std::string ref_detail;
+    v = p3rdlss::FindIntConsoleVariableRef(name, &ref_detail);
+    if (v == nullptr) {
+      variable.detail += "; " + ref_detail;
+      return "not found";
+    }
+    copies = 1;
+    variable.detail = ref_detail;
+  }
+  if (boolean && (v[0] < 0 || v[0] > 1 || v[copies - 1] < 0 || v[copies - 1] > 1)) {
+    variable.detail += "; unexpected boolean value";
+    return "unsupported";
+  }
+  variable.Found(v, copies);
+  return std::to_string(variable.Game()) + (copies == 1 ? " (by reference)" : "");
+}
+
 EngineVariable<float> g_max_fps;       // t.MaxFPS: the engine's frame rate limit, 0 for none
 EngineVariable<int32_t> g_sync_interval;  // rhi.SyncInterval: present on every n-th refresh while VSync is on
 EngineVariable<float> g_screen_percentage;  // r.ScreenPercentage: the render scale in percent (development, stage 3)
@@ -334,6 +359,11 @@ constexpr int kRtShadows = 2;       // r.RayTracing.Shadows, also the RayTracedS
 constexpr int kRtGi = 3;            // r.RayTracing.GlobalIllumination: 1 brute force, 2 final gather
 constexpr int kRtTranslucency = 4;  // r.RayTracing.Translucency, also the RayTracedTranslucency setting
 EngineVariable<int32_t> g_rt_vars[kRtCount];
+// Unreal's fast AO forces all hits opaque. It sees the inward-facing outer geometry of toon models
+// as solid. Select the engine's material-aware AO permutation whenever we enable the effect.
+constexpr const wchar_t* kAoMaterials = L"r.RayTracing.AmbientOcclusion.EnableMaterials";
+EngineVariable<int32_t> g_ao_materials;
+std::atomic<int> g_dev_ao_materials{-1};  // dev/rt.txt, aomaterials=0 reproduces the fast path
 std::atomic<int> g_rt_modes[kRtCount] = {-1, -1, -1, -1, -1};
 // Development, for Ray Reconstruction: Unreal's denoisers (dev\rt.txt dnreflections= dnocclusion= dnshadowing=
 // dnindirect= dngiray=: -1 the game's, 0 off, 1 the default denoiser, 2 Unreal's screen space one; keys that hold no
@@ -471,6 +501,7 @@ struct SceneBuild {
 };
 std::mutex g_scene_mutex;
 SceneBuild g_scene;
+std::atomic<bool> g_pt_shell{false};  // dev/dump.txt: "1 shell" records the AO geometry with the frame
 std::atomic<int> g_pt_requests{0};  // frames left to try the primary-ray test in
 pipeline_layout g_pt_layout = {0};
 pipeline g_pt_pipeline = {0};
@@ -481,7 +512,7 @@ struct PtConstants {
   float clip_to_translated_world[16];
   float translated_world_to_clip[16];
   float camera_world[3];
-  uint32_t pad0;
+  uint32_t probe_shell;
   uint32_t size[2];
   uint32_t pad1[2];
 };
@@ -603,7 +634,8 @@ void WriteFloat(const wchar_t* key, float value) {
 
 void LoadConfig() {
   g_config.enabled = ReadInt(L"Enabled", 1) != 0;
-  g_config.preset = ReadInt(L"Preset", 0);
+  g_config.preset = dlss_models::SrSetting(ReadInt(L"Preset", dlss_models::kAuto));
+  g_config.rr_preset = dlss_models::RrSetting(ReadInt(L"RayReconstructionPreset", 0));
   g_config.toggle_key = ReadInt(L"ToggleKey", VK_F9);
   g_config.jitter_phases = std::clamp(ReadInt(L"JitterPhases", 16), 0, 64);
   g_config.upsampling_path = ReadInt(L"UpsamplingPath", 1) != 0;
@@ -636,6 +668,7 @@ void LoadConfig() {
 void SaveConfig() {
   WriteInt(L"Enabled", g_config.enabled);
   WriteInt(L"Preset", g_config.preset);
+  WriteInt(L"RayReconstructionPreset", g_config.rr_preset);
   WriteInt(L"ToggleKey", g_config.toggle_key);
   WriteInt(L"JitterPhases", g_config.jitter_phases);
   WriteInt(L"UpsamplingPath", g_config.upsampling_path);
@@ -1276,6 +1309,7 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
         for (auto& mode : g_denoiser_modes) mode = -1;
         for (auto& mode : g_gi_quality_modes) mode = -1;
         g_gi_percent_mode = -1.0f;
+        g_dev_ao_materials = -1;
         g_config.ray_reconstruction = g_rr_from_ini.load();
       }
       for (int i = 0; i < kRtCount; ++i) {  // gi also takes 2, final gather (1 is brute force)
@@ -1300,6 +1334,8 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
         if (const char* const at = std::strstr(text, key.c_str()))
           g_gi_quality_modes[i] = std::clamp(std::atoi(at + key.size()), -1, 1024);
       }
+      if (const char* const at = std::strstr(text, "aomaterials="))
+        g_dev_ao_materials = std::clamp(std::atoi(at + 12), -1, 1);
       if (const char* const at = std::strstr(text, "aoc=")) g_aoc_on = std::atoi(at + 4) != 0;
       if (const char* const at = std::strstr(text, "aoskip="))
         g_aoc_skip = static_cast<uint32_t>(std::strtoul(at + 7, nullptr, 0)) & 0xFFFEu;
@@ -1365,6 +1401,7 @@ void DevDumpPresent(command_queue* queue, uint64_t frame) {
         char text[16] = {};
         const int n = std::fgets(text, sizeof(text), f) != nullptr ? std::atoi(text) : 0;
         if (n > 0 && n <= 32) count = n;
+        g_pt_shell = std::strstr(text, "shell") != nullptr;
         std::fclose(f);
       }
       fs::remove(trigger, error);
@@ -2215,6 +2252,9 @@ struct AoBackupTexture {
 struct PendingRestore {
   resource target = {0};  // the game's texture
   resource from = {0};    // its copy
+#ifdef P3R_DEVELOPER
+  uint64_t dump_frame = 0;  // capture the same AO history again after restoring it
+#endif
 };
 std::mutex g_ao_backup_mutex;
 std::array<AoBackupTexture, 4> g_ao_backups;
@@ -2403,7 +2443,10 @@ void AoAddPending(const PendingRestore* restores, uint32_t count) {
 
 // Puts the textures AoFix changed back from their backups (pixel shader resources after their last reader).
 bool AoRestore(command_list* cmd) {
-  std::lock_guard lock(g_ao_backup_mutex);
+#ifdef P3R_DEVELOPER
+  PendingRestore capture;
+#endif
+  std::unique_lock lock(g_ao_backup_mutex);
   const uint32_t n = g_ao_restore.exchange(0);
   for (uint32_t i = 0; i < n && i < g_ao_pending.size(); ++i) {
     const PendingRestore r = g_ao_pending[i];
@@ -2412,7 +2455,15 @@ bool AoRestore(command_list* cmd) {
     cmd->barrier(r.target, resource_usage::shader_resource, resource_usage::copy_dest);
     cmd->copy_resource(r.from, r.target);
     cmd->barrier(r.target, resource_usage::copy_dest, resource_usage::shader_resource);
+#ifdef P3R_DEVELOPER
+    if (r.dump_frame) capture = r;
+#endif
   }
+#ifdef P3R_DEVELOPER
+  lock.unlock();
+  if (capture.dump_frame)
+    DevTextureCopy(cmd, capture.target, resource_usage::shader_resource, capture.dump_frame, "aorestored");
+#endif
   return n != 0;
 }
 
@@ -2643,6 +2694,13 @@ void AocDraw(command_list* cmd, uint32_t vertices, uint32_t instances) {
       if (n != 0) {
         fixed = AoFix(cmd, *data, gbuffer, targets, n, kAoFixControl);
         if (fixed) {
+#ifdef P3R_DEVELOPER
+          if (g_config.dev_dumps && g_dev_frames_left.load() > 0 && targets[0].mode == 0) {
+            const uint64_t frame = g_frame.load();
+            restores[0].dump_frame = frame;
+            DevTextureCopy(cmd, mask, resource_usage::shader_resource, frame, "aofixed");
+          }
+#endif
           AoAddPending(restores, n);
           ++g_ao_fixes;
         }
@@ -3083,6 +3141,7 @@ bool RunPrimaryRays(command_list* cmd, resource depth, format depth_format, uint
     return false;
   }
   PtConstants k = {};
+  k.probe_shell = g_pt_shell && g_dev_frames_left.load() > 0;
   if (!Invert4x4(c.translated_world_to_clip, k.clip_to_translated_world)) {
     *why = "TranslatedWorldToClip is singular";
     return false;
@@ -3624,6 +3683,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
     return false;
   }
   const bool want_rr = materials && rr_requested;
+  const int active_preset = want_rr ? g_config.rr_preset.load() : g_config.preset.load();
   if (g_config.ray_reconstruction && !g_dlss.ray_reconstruction_available()) {
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true))
@@ -3634,14 +3694,14 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
   if (g_dlss.has_feature() &&
       (g_dlss.feature_width() != width || g_dlss.feature_height() != height ||
        !g_dlss.accepts(render_width, render_height) || std::fabs(g_dlss.feature_scale() - scale) > 0.01f ||
-       g_dlss.feature_preset() != g_config.preset ||
+       g_dlss.feature_preset() != active_preset ||
        (!want_rr && g_dlss.feature_auto_exposure() == game_exposure) ||  // Ray Reconstruction takes no exposure
        g_dlss.feature_ray_reconstruction() != want_rr)) {
     g_recreate = true;  // the old feature may still be in flight; it is released at the present once the GPU is idle
     return false;
   }
   if (!g_dlss.has_feature()) {
-    const bool created = g_dlss.Create(native, width, height, render_width, render_height, scale, g_config.preset,
+    const bool created = g_dlss.Create(native, width, height, render_width, render_height, scale, active_preset,
                                        true, !game_exposure, want_rr);
     RestoreState(cmd_list, data);
     if (created) {
@@ -3694,12 +3754,13 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
 
   // Path tracing, stage 0b (development): on request, primary rays against the game's own acceleration structure,
   // dumped beside the game's depth.
-  if (g_config.dev_dumps && g_pt_requests.load() > 0) {
+  const bool shell = g_pt_shell && g_dev_frames_left.load() > 0;
+  if (g_config.dev_dumps && (shell || g_pt_requests.load() > 0)) {
     std::string pt_why;
     if (RunPrimaryRays(cmd_list, depth, depth_format, in_width, in_height, render_width, render_height, c, &pt_why)) {
-      DevTextureCopy(cmd_list, g_pt_texture, resource_usage::shader_resource, g_frame.load(), "ptprimary");
+      DevTextureCopy(cmd_list, g_pt_texture, resource_usage::shader_resource, g_frame.load(), shell ? "aoshell" : "ptprimary");
       g_pt_requests = 0;
-    } else if (--g_pt_requests == 0) {
+    } else if (shell || --g_pt_requests == 0) {
       Log(reshade::log::level::warning, "Development: primary rays not run: " + pt_why + ".");
     }
     RestoreState(cmd_list, data);
@@ -3776,11 +3837,11 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
                   "\"ssao_blue\": %d, \"ssao_step\": %d, \"ssao_zeroed\": %d, \"stbn_frame\": %llu, "
                   "\"rt\": [%d, %d, %d, %d, %d], \"rt_rays\": %u, \"rt_builds\": %u, "
                   "\"aoc\": %d, \"aoc_replaced\": %d, \"aoskip\": %u, \"aoflags\": %u, \"aofix\": %d, "
-                  "\"aofix_ran\": %d, \"aochars\": %.2f, \"gichars\": %.2f, \"ao_restored\": [%llu, %llu, %llu], "
-                  "\"rr\": %d, \"denoisers\": [%d, %d, %d, %d, %d], \"gipct\": %.0f}",
+                  "\"aofix_ran\": %d, \"aochars\": %.8f, \"gichars\": %.2f, \"ao_restored\": [%llu, %llu, %llu], "
+                  "\"ao_materials\": %d, \"rr\": %d, \"denoisers\": [%d, %d, %d, %d, %d], \"gipct\": %.0f}",
                   static_cast<unsigned long long>(frame), static_cast<unsigned long long>(dispatch), render_width,
                   render_height, in_width, in_height, width, height, jitter_x, jitter_y, c.pre_exposure,
-                  samples != nullptr ? samples[1] : -1, in.reset ? 1 : 0, g_config.mode, g_config.preset,
+                  samples != nullptr ? samples[1] : -1, in.reset ? 1 : 0, g_config.mode, active_preset,
                   c.taa_params[0], c.taa_params[1], c.taa_params[2], c.taa_params[3], g_dev_no_ssao.load() ? 1 : 0,
                   g_config.ssao_blue_noise ? 1 : 0, g_noise_active.load() ? 1 : 0, g_ao_step.load(),
                   g_ao_zeroed.load() ? 1 : 0,
@@ -3792,6 +3853,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data) {
                   static_cast<unsigned long long>(g_ao_restored_after.load()),
                   static_cast<unsigned long long>(g_ao_restored_at_taa.load()),
                   static_cast<unsigned long long>(g_ao_restore_missed.load()),
+                  g_ao_materials.values.load() ? g_ao_materials.Value() : -1,
                   g_dlss.feature_ray_reconstruction() ? 1 : 0, g_denoisers[0].Value(), g_denoisers[1].Value(),
                   g_denoisers[2].Value(), g_denoisers[3].Value(), g_denoisers[4].Value(),
                   g_gi_percent.values.load() != nullptr ? g_gi_percent.Value() : -1.0f);
@@ -4068,38 +4130,22 @@ void StartNvidia(ID3D12Device* device) {
     g_ao_levels.Found(ao);
   {
     std::string found;
-    for (int i = 0; i < kRtCount; ++i) {
-      int32_t* v = p3rdlss::FindIntConsoleVariable(kRtVariables[i], &g_rt_vars[i].detail);
-      int copies = 2;
-      if (v == nullptr) {  // r.RayTracing.Reflections and .AmbientOcclusion are registered by reference
-        std::string ref_detail;
-        v = p3rdlss::FindIntConsoleVariableRef(kRtVariables[i], &ref_detail);
-        if (v != nullptr)
-          copies = 1, g_rt_vars[i].detail = ref_detail;
-        else
-          g_rt_vars[i].detail += "; " + ref_detail;
-      }
-      if (v != nullptr) g_rt_vars[i].Found(v, copies);
-      found += std::string(i ? ", " : "") + kRtKeys[i] + " " +
-               (v != nullptr ? std::to_string(v[copies - 1]) + (copies == 1 ? " (by reference)" : "") : "not found");
+    for (int i = 0; i < kRtCount; ++i)
+      found += std::string(i ? ", " : "") + kRtKeys[i] + " " + BindEngineInt(kRtVariables[i], g_rt_vars[i]);
+    found += ", AO materials " + BindEngineInt(kAoMaterials, g_ao_materials, true);
+    if (g_config.dev_dumps) {
+      EngineVariable<int32_t> global, shadows;
+      found += ", global materials " + BindEngineInt(L"r.RayTracing.EnableMaterials", global);
+      found += ", shadow materials " + BindEngineInt(L"r.RayTracing.Shadows.EnableMaterials", shadows);
     }
     Log(reshade::log::level::info, "The game's ray tracing variables: " + found + ".");
+    if (!g_ao_materials.values.load())
+      Log(reshade::log::level::warning, "Leaving AO to the game. Cannot select material-aware AO: " +
+                                            g_ao_materials.detail);
     found.clear();
-    for (int i = 0; i < kDenoiserCount; ++i) {
-      int32_t* v = p3rdlss::FindIntConsoleVariable(kDenoiserVariables[i], &g_denoisers[i].detail);
-      int copies = 2;
-      if (v == nullptr) {
-        std::string ref_detail;
-        v = p3rdlss::FindIntConsoleVariableRef(kDenoiserVariables[i], &ref_detail);
-        if (v != nullptr)
-          copies = 1, g_denoisers[i].detail = ref_detail;
-        else
-          g_denoisers[i].detail += "; " + ref_detail;
-      }
-      if (v != nullptr) g_denoisers[i].Found(v, copies);
+    for (int i = 0; i < kDenoiserCount; ++i)
       found += std::string(i ? ", " : "") + kDenoiserKeys[i] + " " +
-               (v != nullptr ? std::to_string(v[copies - 1]) + (copies == 1 ? " (by reference)" : "") : "not found");
-    }
+               BindEngineInt(kDenoiserVariables[i], g_denoisers[i]);
     if (float* const pct = p3rdlss::FindFloatConsoleVariable(L"r.RayTracing.GlobalIllumination.ScreenPercentage",
                                                              &g_gi_percent.detail);
         pct != nullptr && std::isfinite(pct[1]) && pct[1] > 0.0f && pct[1] <= 100.0f) {
@@ -4110,21 +4156,9 @@ void StartNvidia(ID3D12Device* device) {
     }
     Log(reshade::log::level::info, "Development: the game's denoisers: " + found + ".");
     found.clear();
-    for (int i = 0; i < kGiQualityCount; ++i) {
-      int32_t* v = p3rdlss::FindIntConsoleVariable(kGiQualityVariables[i], &g_gi_quality[i].detail);
-      int copies = 2;
-      if (v == nullptr) {
-        std::string ref_detail;
-        v = p3rdlss::FindIntConsoleVariableRef(kGiQualityVariables[i], &ref_detail);
-        if (v != nullptr)
-          copies = 1, g_gi_quality[i].detail = ref_detail;
-        else
-          g_gi_quality[i].detail += "; " + ref_detail;
-      }
-      if (v != nullptr) g_gi_quality[i].Found(v, copies);
+    for (int i = 0; i < kGiQualityCount; ++i)
       found += std::string(i ? ", " : "") + kGiQualityKeys[i] + " " +
-               (v != nullptr ? std::to_string(v[copies - 1]) + (copies == 1 ? " (by reference)" : "") : "not found");
-    }
+               BindEngineInt(kGiQualityVariables[i], g_gi_quality[i]);
     Log(reshade::log::level::info, "Development: the game's GI quality variables: " + found + ".");
   }
   {
@@ -4225,6 +4259,7 @@ void OnDestroyDevice(device* dev) {
   g_screen_percentage.Restore();
   g_ao_levels.Restore();
   for (auto& v : g_rt_vars) v.Restore();
+  g_ao_materials.Restore();
   for (auto& v : g_denoisers) v.Restore();
   g_gi_percent.Restore();
   for (auto& v : g_gi_quality) v.Restore();
@@ -4339,7 +4374,16 @@ void ApplyEngineVariables() {
   for (int i = 0; i < kRtCount; ++i) {
     int mode = g_rt_modes[i];  // development: the overlay's or dev\rt.txt's switch, -1 for none
     if (mode < 0 && i == kRtShadows && g_config.rt_shadows) mode = 1;
-    if (mode < 0 && i == kRtAo && g_config.rt_ao && materials) mode = 1;
+    if (i == kRtAo) {
+      if (mode < 0 && g_config.rt_ao && materials) mode = 1;
+      if (mode == 1 && (!g_ao_materials.values.load() || !g_rt_vars[i].values.load())) mode = -1;
+      const int force = g_config.dev_dumps ? g_dev_ao_materials.load() : -1;
+      const int target = force < 0 ? 1 : force;
+      if (mode == 1 && (!g_ao_materials.overriding || g_ao_materials.Value() != target))
+        Log(reshade::log::level::info, target ? "Using material-aware ray-traced AO."
+                                            : "Development: forcing opaque AO hits.");
+      if (mode == 1) g_ao_materials.Apply(true, target);
+    }
     if (mode < 0 && i == kRtGi && g_config.rt_gi) mode = 2;  // final gather
     if (mode < 0 && i == kRtTranslucency && g_config.rt_translucency) mode = 1;
     static bool overridden[kRtCount] = {};
@@ -4354,6 +4398,13 @@ void ApplyEngineVariables() {
       char text[120];
       std::snprintf(text, sizeof(text), "The game set %ls to %d.", kRtVariables[i], g_rt_vars[i].Game());
       Log(reshade::log::level::info, text);
+    }
+    if (i == kRtAo && mode != 1) {
+      const bool restored = g_ao_materials.overriding;
+      g_ao_materials.Apply(false, 0);
+      if (restored)
+        Log(reshade::log::level::info, "Restored the game's AO material setting to " +
+                                          std::to_string(g_ao_materials.Value()) + ".");
     }
   }
   // Unreal's denoisers: off while Ray Reconstruction runs, as it takes the ray traced signal as it is. It runs: DLSS and
@@ -4492,7 +4543,7 @@ void OnPresent(command_queue* queue, swapchain*, const rect*, const rect*, uint3
   // These are temporary in-memory overrides. Release builds have no diagnostic keys.
   if (!modifier) {
     int pressed = 0;
-    for (int key = VK_F16; key <= VK_F21; ++key)
+    for (int key = VK_F16; key <= VK_F23; ++key)
       if (KeyPressed(key)) pressed = key;
     if (pressed) {
       if (pressed == VK_F16) g_config.mode = 1;
@@ -4501,6 +4552,19 @@ void OnPresent(command_queue* queue, swapchain*, const rect*, const rect*, uint3
       if (pressed == VK_F19) g_config.rt_ao = !g_config.rt_ao;
       if (pressed == VK_F20) g_config.rt_shadows = !g_config.rt_shadows;
       if (pressed == VK_F21) g_config.ray_reconstruction = !g_config.ray_reconstruction;
+      // Forward and reverse order, with neither DevDumps nor a write to the user's INI.
+      if (pressed == VK_F22 || pressed == VK_F23) {
+        const int step = pressed == VK_F22 ? 1 : -1;
+        if (g_config.ray_reconstruction) {
+          const int index = dlss_models::RrIndex(g_config.rr_preset);
+          constexpr int count = dlss_models::kRrCount;
+          g_config.rr_preset = dlss_models::kRrChoices[(index + step + count) % count];
+        } else {
+          const int index = dlss_models::SrIndex(g_config.preset);
+          constexpr int count = dlss_models::kSrCount;
+          g_config.preset = dlss_models::kSrChoices[(index + step + count) % count];
+        }
+      }
       char text[180];
       std::snprintf(text, sizeof(text),
                     "Lighting check: mode %d, shadows %d, AO %d, RR %d. Prior frame: %u ray dispatches, "
@@ -4568,16 +4632,6 @@ void OnOverlay(effect_runtime*) {
                         "quality for frame rate. Needs the Halton jitter path below; RenderScale in the ini "
                         "overrides it.");
 
-  // NVIDIA's default depends on the mode (DLSS 310: K for DLAA, Quality and Balanced, M for Performance, L for Ultra
-  // Performance); the list names the one the current mode gets.
-  const std::string default_name = std::string("NVIDIA's default for this mode (") +
-                                   p3rdlss::DefaultPresetLetter(RenderScale()) + ")";
-  const char* const preset_names[] = {default_name.c_str(), "E (older CNN model, lightest)", "J", "K", "L", "M"};
-  static const int kPresetValues[] = {0, 5, 10, 11, 12, 13};
-  constexpr int kPresetCount = 6;
-  int index = 0;
-  for (int i = 0; i < kPresetCount; ++i)
-    if (kPresetValues[i] == g_config.preset) index = i;
   const bool materials = MaterialsAvailable();
   if (!materials && (g_config.ray_reconstruction || g_config.rt_ao)) {
     ImGui::TextWrapped("RenoDX UE Extended material access is unavailable. Using the game's AO and denoisers. "
@@ -4586,17 +4640,15 @@ void OnOverlay(effect_runtime*) {
       ImGui::TextWrapped("Enable DLSS Quality or another upscaling mode to use these effects.");
   }
   const bool rr_chosen = materials && g_config.ray_reconstruction && g_rr_available;
+  int sr_index = dlss_models::SrIndex(g_config.preset);
   ImGui::BeginDisabled(rr_chosen);
-  if (ImGui::Combo("Preset", &index, preset_names, kPresetCount)) {
-    g_config.preset = kPresetValues[index];
+  if (ImGui::Combo("Super Resolution preset", &sr_index, dlss_models::kSrNames, dlss_models::kSrCount)) {
+    g_config.preset = dlss_models::kSrChoices[sr_index];
     g_recreate = true;
     SaveConfig();
   }
   ImGui::EndDisabled();
-  ImGui::SetItemTooltip("NVIDIA's default picks per mode: K (transformer) for DLAA, Quality and Balanced, M for "
-                        "Performance, L for Ultra Performance.\nA letter here applies to every mode. L and M cost more "
-                        "than K (much more on RTX 20 and 30 cards); E is the older CNN model, about half of K's cost.\n"
-                        "Super resolution only: Ray Reconstruction (below) always runs NVIDIA's default.");
+  ImGui::SetItemTooltip("%s", dlss_models::kSrHelp);
 
   if (ImGui::SliderInt("Jitter phases", &g_config.jitter_phases, 0, 32)) g_reset = true;
   if (ImGui::IsItemDeactivatedAfterEdit()) SaveConfig();
@@ -4640,19 +4692,19 @@ void OnOverlay(effect_runtime*) {
                         "off. Costs about 1.5 ms a frame in Paulownia Mall at Performance on an RTX 5070 Ti, more "
                         "at higher render scales. Needs a ray tracing (RTX) card; works with or without DLSS.");
   bool rt_ao = g_config.rt_ao;
-  ImGui::BeginDisabled(g_rt_vars[kRtAo].values.load() == nullptr);
+  ImGui::BeginDisabled(!g_rt_vars[kRtAo].values.load() || !g_ao_materials.values.load());
   if (ImGui::Checkbox("Ray-traced AO", &rt_ao)) {
     g_config.rt_ao = rt_ao;
     SaveConfig();
   }
   ImGui::EndDisabled();
-  ImGui::SetItemTooltip("Ambient occlusion from the game's own ray tracing instead of SSAO: soft shading where "
-                        "geometry really encloses (corners, ledges, under things) and none on open surfaces. The "
-                        "game's characters get a share of it (below), as their toon shading undoes it in a way that "
-                        "only holds for SSAO's range. Costs about 0.8 ms a frame in Paulownia Mall at Performance on "
-                        "an RTX 5070 Ti. Needs a ray tracing (RTX) card.");
+  ImGui::SetItemTooltip("The game's ray-traced ambient occlusion checks material visibility, so hidden layers "
+                        "on toon models do not block the light. The share below keeps the shading within the "
+                        "range expected by the character pass.");
+  if (!g_ao_materials.values.load())
+    ImGui::TextWrapped("Material-aware ray tracing is unavailable. The game controls AO.");
   float characters = g_config.rt_ao_characters;
-  ImGui::BeginDisabled(!g_config.rt_ao);
+  ImGui::BeginDisabled(!g_config.rt_ao || !g_rt_vars[kRtAo].values.load() || !g_ao_materials.values.load());
   if (ImGui::SliderFloat("Characters' share of it", &characters, 0.0f, 0.5f, "%.2f")) {
     g_config.rt_ao_characters = characters;
     SaveConfig();
@@ -4696,6 +4748,15 @@ void OnOverlay(effect_runtime*) {
   ImGui::SetItemTooltip("Replaces DLSS Super Resolution with Ray Reconstruction. It denoises shadows, AO and the "
                         "game's existing reflections. Can reduce shimmering on leaves and floor tiles. Flat textures "
                         "can look softer. Requires DLSS and nvngx_dlssd.dll in the Persona3ReloadDLSS folder.");
+  ImGui::BeginDisabled(!rr);
+  int rr_index = dlss_models::RrIndex(g_config.rr_preset);
+  if (ImGui::Combo("Ray Reconstruction preset", &rr_index, dlss_models::kRrNames, dlss_models::kRrCount)) {
+    g_config.rr_preset = dlss_models::kRrChoices[rr_index];
+    if (rr_chosen) g_recreate = true;
+    SaveConfig();
+  }
+  ImGui::SetItemTooltip("%s", dlss_models::kRrHelp);
+  ImGui::EndDisabled();
 
   ImGui::Separator();
   if (ImGui::Checkbox("NVIDIA Reflex low latency", &g_config.reflex)) SaveConfig();
@@ -4790,6 +4851,8 @@ void OnOverlay(effect_runtime*) {
                   g_rt_vars[kRtAo].Game(), g_aofix_ran ? "corrected for the characters" : "not drawn this frame");
     else
       ImGui::TextWrapped("Ray-traced AO: r.RayTracing.AmbientOcclusion not found (%s)", g_rt_vars[kRtAo].detail.c_str());
+    if (g_ao_materials.values.load())
+      ImGui::Text("AO material checks %d (game %d)", g_ao_materials.Value(), g_ao_materials.Game());
     ImGui::Text("Its original back after the character pass %llu times, at the TAA %llu, missed %llu",
                 static_cast<unsigned long long>(g_ao_restored_after.load()),
                 static_cast<unsigned long long>(g_ao_restored_at_taa.load()),
@@ -4947,7 +5010,7 @@ void Initialize(HMODULE module) {
                 "Loaded version " PROJECT_VERSION_STRING
                 ". DLSS %s, %s; toggle key %s; %d jitter phases; upsampling path %s, mip bias %.2f; preset %d.",
                 g_config.enabled ? "on" : "off", kModes[g_config.mode].name, KeyName(g_config.toggle_key).c_str(),
-                g_config.jitter_phases, g_config.upsampling_path ? "on" : "off", g_config.mip_bias, g_config.preset);
+                g_config.jitter_phases, g_config.upsampling_path ? "on" : "off", g_config.mip_bias, g_config.preset.load());
   Log(reshade::log::level::info, text);
 }
 

@@ -12,6 +12,50 @@ independent. ReShade 6.9.1 full and RenoDX UE Extended are separate downloads. T
 path for shadows and AO is Unreal's. Only development experiments issue custom rays here.
 Use ReShade's API 21 events, GPU addresses and dispatch helpers for those experiments.
 
+### AO visibility regression, December 2026
+
+Unreal was tracing AO with `r.RayTracing.AmbientOcclusion.EnableMaterials=0`. Its AO shader
+forces all hits opaque. The global and shadow material settings were already 1. In Paulownia
+Mall, toggling direct shadows left a curved line under Junpei's eye. Toggling AO removed it.
+It was already in the raw mask, ahead of the toon correction, RR or HDR.
+
+On the affected model sections, a ray from the rasterized surface toward the camera meets
+another front-facing segment of the same instance. Its edge follows the line. This is
+consistent with an inverted shell. The test does not identify the authoring purpose of each
+triangle. The effect extends to clothing and the protagonist. With the game's AO mask
+(0x0C), force-opaque hits and one sample, 99.2% of these paired pixels had zero visibility.
+At eight samples 98.4% still did. Checking materials brought that last figure to 0.7%.
+Two-sided tracing alone made no meaningful difference. See `src/pt_primary.hlsl` for the
+geometry measurement. It never participates in the production image.
+
+Select the material-aware permutation before requesting AO. Restore the game's setting
+after releasing AO or unloading the add-on. A missing switch leaves AO with the game.
+Keep the toon range conversion and exact restoration. The two issues have separate causes.
+At 3840×2160 HDR, RR F and both lighting effects, two runs per setting in reverse order
+on a 5070 Ti averaged 42.18 → 41.52 FPS at native, 80.50 → 79.34 at Quality and
+113.85 → 113.52 at Performance. These include the full frame. The camera was stationary,
+NPCs were moving and six seconds of presents were measured per sample.
+
+To check a development build, use a fresh dump directory in the mall with Junpei and
+the player visible. Keep the normal 0.35 share, shadows, AO and RR enabled. Write
+`1 shell` to `dev/dump.txt` and wait for the frame to finish. Repeat after setting
+`aomaterials=0` in `dev/rt.txt` as a negative control, then `aomaterials=-1` to go back
+to normal. Wait for the switch in the log before each capture. Run
+`python tools/check_ao_materials.py <dev/frames> --with-control` and the RR check below.
+The checker tests this view's paired geometry, static control, toon conversion and
+bit-exact restoration. Omit the flag for a directory containing only fixed frames.
+Do not apply the mall thresholds to unrelated views.
+
+### DLSS models
+
+SR Auto uses the D3D12 adapter's LUID. RTX 20 and 30 prefer K. Other cards use
+the [bundled SDK](https://github.com/NVIDIA/DLSS/releases/tag/v310.9.16) recommendation.
+Existing INIs keep their explicit choices. RR uses a separate hint, default 0 (F).
+With the old AO path, native RR F ran around 42 FPS here, D/E around 39. At 50%,
+F ran around 113 and D/E around 118. Prefer the current model at native and let
+users choose the trade-off. On a developer build with dumps enabled, F22 and F23
+step the active preset without saving it. Verify the reported NGX model before timing.
+
 ### Check RR before judging the picture
 
 Build with `-Developer`, use a disposable INI with `DevDumps=1`, enable RR and get in game.

@@ -30,7 +30,8 @@ Ray Reconstruction enabled. See START HERE.txt in that ZIP for the complete setu
   Persona3ReloadDLSS.ini (each one is described there):
   - Mode: DLAA (100%, the default) for image quality; Quality (67%), Balanced (58%), Performance (50%) or Ultra
     Performance (33%) render at a lower resolution and let DLSS upscale, for more frames.
-  - Preset: NVIDIA's default picks K for DLAA, Quality and Balanced, M for Performance and L for Ultra Performance.
+  - Leave Super Resolution on Auto. It prefers K on RTX 20 and 30. On newer cards the bundled SDK picks
+    K for DLAA, Quality and Balanced, M for Performance and L for Ultra Performance. E is a manual legacy option.
   - Reflex: NVIDIA Reflex low-latency mode, on by default.
   - Frame rate cap: the game's own options stop at 120 FPS. A cap here replaces the game's limit, for example 237 on
     a 240 Hz display with G-SYNC or FreeSync; 0 keeps the game's.
@@ -39,11 +40,12 @@ Ray Reconstruction enabled. See START HERE.txt in that ZIP for the complete setu
     corners under DLSS; this replaces it with blue noise that changes every frame.
   - Ray-traced shadows: off by default. The game has ray tracing on but leaves its shadows off; this turns them on
     for sharper, more defined shadows, at about 1.5 ms a frame (more at higher render scales). Needs an RTX card.
-  - Ray-traced AO: off by default. Ambient occlusion from the game's ray tracing instead of SSAO, deeper in
-    corners and creases, at about 0.8 ms a frame. The characters keep a share of it (RayTracedAOCharacters, 0.35),
-    as the game's toon shading only works with SSAO's range. Needs an RTX card.
+  - Ray-traced AO is off by default. On RTX cards, it checks material visibility to prevent false contours
+    on layered meshes. Character shading keeps 35% of the occlusion by default to fit the game's toon shading.
+    If material checks are unavailable, the game keeps its original AO.
   - DLSS Ray Reconstruction replaces DLSS Super Resolution and denoises the game's shadows, AO and reflections
-    while active. It uses the default RR preset. Try a higher render scale if fine detail looks soft.
+    while active. Its separate preset defaults to NVIDIA's choice (F in 310.9.16). D, E and F can be selected
+    manually. Try a higher render scale if fine detail looks soft.
     This requires nvngx_dlssd.dll. The enhanced archive enables this, shadows, AO and Quality together.
 - ReShade.log in P3R\Binaries\Win64 has the add-on's messages, prefixed [P3RDLSS].
 

@@ -36,8 +36,10 @@ Display and performance
   use a few frames below refresh, such as 237 at 240 Hz. The portable INI
   leaves FrameRateCap=0 so it starts with the game's own limit.
 * F9 toggles DLSS and Ray Reconstruction together. Shadows and AO have
-  independent controls. To check just the denoiser, switch Ray Reconstruction
-  off in the overlay, keeping DLSS enabled. Performance (50%) reduces GPU load.
+  independent controls. Keep Ray Reconstruction on with the enhanced lighting.
+  Its default is F in the bundled SDK. Performance (50%) reduces GPU load.
+* AO checks material visibility on every surface to avoid false shadows from
+  hidden mesh layers. Switching AO off returns the material setting to the game.
 * Check ReShade.log for [P3RDLSS], a created feature showing Ray Reconstruction
   and frames with zero failures. On unsupported views the game can use TAA.
 

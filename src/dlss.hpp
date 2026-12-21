@@ -41,9 +41,6 @@ struct DlssInputs {
   float view_to_clip[16] = {};
 };
 
-// The preset NVIDIA's default picks for the quality mode a render scale maps to: "K", "M" or "L".
-const char* DefaultPresetLetter(float scale);
-
 class Dlss {
  public:
   // Initializes NGX for the device. nvngx_dlss.dll is loaded from `dll_dir`; NGX writes its logs to `log_dir`.
@@ -53,7 +50,7 @@ class Dlss {
   // Records feature creation on the command list for an output of `width` x `height` and render sizes up to
   // `render_width` x `render_height`. `scale` (render / output size) picks DLSS's quality mode, 1 for DLAA. `hdr`:
   // linear HDR color (before tonemapping). For HDR without `auto_exposure`, every evaluation must pass an exposure
-  // texture. `ray_reconstruction`: Ray Reconstruction in place of super resolution (NVIDIA's default preset; it
+  // texture. `ray_reconstruction`: Ray Reconstruction in place of super resolution (separate D/E/F presets; it
   // takes no exposure texture, and its evaluations need the guides).
   bool Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t height, uint32_t render_width,
               uint32_t render_height, float scale, int preset, bool hdr, bool auto_exposure,
@@ -90,6 +87,7 @@ class Dlss {
   NVSDK_NGX_Handle* feature_ = nullptr;
   bool initialized_ = false;
   bool available_ = false;
+  bool prefer_k_ = false;
   uint32_t width_ = 0;
   uint32_t height_ = 0;
   float scale_ = 1.0f;

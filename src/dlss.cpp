@@ -2,6 +2,9 @@
 
 #include "dlss.hpp"
 
+#include "dlss_models.hpp"
+#include "model_log.hpp"
+
 #include <reshade.hpp>
 
 #include <nvsdk_ngx.h>
@@ -33,8 +36,6 @@ struct Mode {
 };
 constexpr Mode kModes[] = {
     {NVSDK_NGX_PerfQuality_Value_DLAA, 1.0f, "DLAA", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA},
-    {NVSDK_NGX_PerfQuality_Value_UltraQuality, 0.77f, "Ultra Quality",
-     NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality},
     {NVSDK_NGX_PerfQuality_Value_MaxQuality, 0.667f, "Quality", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality},
     {NVSDK_NGX_PerfQuality_Value_Balanced, 0.58f, "Balanced", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced},
     {NVSDK_NGX_PerfQuality_Value_MaxPerf, 0.5f, "Performance", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance},
@@ -42,7 +43,7 @@ constexpr Mode kModes[] = {
      NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance},
 };
 
-// DLAA at full size, otherwise the mode whose ratio is closest.
+// NGX 310.9 rejects UltraQuality. Use Quality for intermediate scales above 67%, DLAA only at native.
 const Mode& PickMode(float scale) {
   if (scale >= 0.999f) return kModes[0];
   const Mode* best = &kModes[1];
@@ -53,7 +54,11 @@ const Mode& PickMode(float scale) {
   return *best;
 }
 
+dlss_models::ModelLog g_model_log;
+
 void NVSDK_CONV OnNgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {
+  if (!message) return;
+  g_model_log.Observe(message);
   std::string line = message;
   while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
   // NGX is chatty; only pass on problems.
@@ -64,17 +69,9 @@ void NVSDK_CONV OnNgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX
 
 }  // namespace
 
-// The SDK's defaults (nvsdk_ngx_defs.h, 310.x): M for Performance, L for Ultra Performance, K for the other modes.
-const char* DefaultPresetLetter(float scale) {
-  switch (PickMode(scale).value) {
-    case NVSDK_NGX_PerfQuality_Value_MaxPerf: return "M";
-    case NVSDK_NGX_PerfQuality_Value_UltraPerformance: return "L";
-    default: return "K";
-  }
-}
-
 bool Dlss::Init(ID3D12Device* device, const std::wstring& dll_dir, const std::wstring& log_dir) {
   device_ = device;
+  prefer_k_ = dlss_models::PreferK(device);
   const wchar_t* paths[] = {dll_dir.c_str()};
   NVSDK_NGX_FeatureCommonInfo info = {};
   info.PathListInfo.Path = paths;
@@ -148,8 +145,10 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
     return false;
   }
   ReleaseFeature();
-  for (const Mode& m : kModes) NVSDK_NGX_Parameter_SetUI(params_, m.preset_hint, static_cast<unsigned>(preset));
-  // Ray Reconstruction: NVIDIA's default preset for every mode, as NVIDIA recommends.
+  const int model = ray_reconstruction ? dlss_models::RrSetting(preset) : dlss_models::SrHint(preset, prefer_k_);
+  if (!ray_reconstruction)
+    for (const Mode& m : kModes) NVSDK_NGX_Parameter_SetUI(params_, m.preset_hint, static_cast<unsigned>(model));
+  // Ray Reconstruction has a separate set of hints.
   if (ray_reconstruction)
     for (const char* const hint :
          {NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA,
@@ -158,7 +157,7 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
           NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance,
           NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance,
           NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality})
-      NVSDK_NGX_Parameter_SetUI(rr_params_, hint, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default);
+      NVSDK_NGX_Parameter_SetUI(rr_params_, hint, static_cast<unsigned>(model));
 
   // The smallest render size the mode accepts; the feature is created for the size the game renders at.
   const Mode& mode = PickMode(scale);
@@ -192,6 +191,7 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
   if (hdr) flags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
   NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
+  g_model_log.Begin(ray_reconstruction, mode.name);
   if (ray_reconstruction) {
     // Hardware depth, the roughness in the normals' .w; no exposure texture or auto-exposure for Ray Reconstruction.
     NVSDK_NGX_DLSSD_Create_Params create = {};
@@ -216,6 +216,7 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
     create.InFeatureCreateFlags = flags;
     result = NGX_D3D12_CREATE_DLSS_EXT(cmd, 1, 1, &feature_, params_, &create);
   }
+  const int reported = g_model_log.Finish();
   if (NVSDK_NGX_FAILED(result)) {
     feature_ = nullptr;
     status_ = std::string(ray_reconstruction ? "DLSS Ray Reconstruction" : "DLSS") + " feature creation failed " +
@@ -233,14 +234,9 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   max_height_ = max_h;
   auto_exposure_ = auto_exposure;
   char text[224];
-  char preset_text[40];
-  if (preset == 0)
-    std::snprintf(preset_text, sizeof(preset_text), "NVIDIA's default, %s", DefaultPresetLetter(scale));
-  else
-    std::snprintf(preset_text, sizeof(preset_text), "%d", preset);
-  if (ray_reconstruction) std::snprintf(preset_text, sizeof(preset_text), "NVIDIA's default, Ray Reconstruction");
-  std::snprintf(text, sizeof(text), "running %s (preset %s), render %ux%u to %ux%u, output %ux%u (%s)", mode.name,
-                preset_text, min_w, min_h, max_w, max_h, width, height,
+  const std::string preset_text = dlss_models::ModelStatus(ray_reconstruction, preset, model, reported);
+  std::snprintf(text, sizeof(text), "running %s (%s), render %ux%u to %ux%u, output %ux%u (%s)", mode.name,
+                preset_text.c_str(), min_w, min_h, max_w, max_h, width, height,
                 ray_reconstruction ? "pre-exposure only"
                 : !hdr             ? "after tonemapping"
                 : auto_exposure    ? "auto-exposure"

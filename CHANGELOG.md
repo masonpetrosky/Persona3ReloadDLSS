@@ -2,7 +2,9 @@
 
 ## 0.1.2 release candidate
 
-- Added an Enhanced package with both add-ons, DLSS Quality, Reflex, ray-traced shadows, ambient occlusion and Ray Reconstruction. The two standalone archives retain their previous defaults.
+- Added an Enhanced package with both add-ons, DLSS Quality, Reflex, ray-traced shadows, ambient occlusion and Ray Reconstruction. Standalone archives keep the original lighting defaults.
+- Fixed false contours on faces and clothing. Ray-traced AO now respects material visibility before toon shading. Turning AO off restores the game's material setting.
+- Separated SR and RR presets. Auto prefers SR K on RTX 20 and 30. Other GPUs and RR use NVIDIA's defaults. The log distinguishes requests from reported models, including detected driver overrides.
 - Updated ReShade to 6.9.1 with full add-on support and NVIDIA DLSS to 310.9.16. Packages verify the signed release runtimes. ReShade and the optional HDR add-on are separate downloads.
 - Limited the added ray-tracing features to shadows and AO. Unreal still controls its existing reflections. Kept experimental lighting and diagnostic controls out of the public interface.
 - Fixed character AO restoration across auxiliary views. Shadows and AO work with or without DLSS on supported material layouts.

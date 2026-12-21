@@ -8,7 +8,7 @@ cbuffer Constants : register(b0) {
   row_major float4x4 ClipToTranslatedWorld;  // the inverse of TranslatedWorldToClip, row vectors
   row_major float4x4 TranslatedWorldToClip;  // View's, with the jitter
   float3 CameraWorld;                         // the camera's world position (the translated world's origin)
-  uint Pad0;
+  uint ProbeShell;
   uint2 Size;                                 // the render size
   uint2 Pad1;
 };
@@ -24,6 +24,48 @@ void main(uint3 id : SV_DispatchThreadID) {
   const float3 direction = normalize(near_point.xyz / near_point.w);
 
   RayDesc ray;
+  if (ProbeShell) {
+    // From the visible surface, shoot back toward the eye using the game's AO instance mask. The signed
+    // separation in cm records a front (+) or back (-) hit. Exclude the raster surface itself. Also
+    // identify a triangle at that surface in the original view direction. Inline queries skip alpha tests.
+    const float depth = Depth.Load(int3(id.xy, 0));
+    if (depth <= 0.0) {
+      Output[id.xy] = 0.0;
+      return;
+    }
+    const float4 position = mul(float4(ndc, depth, 1.0), ClipToTranslatedWorld);
+    const float3 surface_pos = position.xyz / position.w;
+    ray.Origin = CameraWorld + surface_pos;
+    ray.Direction = -direction;
+    ray.TMin = 0.02;
+    ray.TMax = 10.0;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> outer;
+    outer.TraceRayInline(Scene, RAY_FLAG_NONE, 0x0C, ray);
+    outer.Proceed();
+    const bool blocked = outer.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    ray.Origin = CameraWorld;
+    ray.Direction = direction;
+    ray.TMin = max(length(surface_pos) - 0.02, 0.0);
+    ray.TMax = length(surface_pos) + 0.02;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> surface;
+    surface.TraceRayInline(Scene, RAY_FLAG_NONE, 0x0C, ray);
+    surface.Proceed();
+    const bool matched = surface.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    float gap = 0.0;
+    uint code = 0x38000000u;  // keep a finite, normal float even with all 26 payload bits set
+    if (blocked) {
+      gap = outer.CommittedRayT() * (outer.CommittedTriangleFrontFace() ? 1.0 : -1.0);
+      code |= min(outer.CommittedGeometryIndex() + 1, 63u) << 18;
+    }
+    if (matched) {
+      code |= min(surface.CommittedInstanceIndex() + 1, 4095u) |
+              (min(surface.CommittedGeometryIndex() + 1, 63u) << 12);
+      if (surface.CommittedTriangleFrontFace()) code |= 1u << 24;
+      if (blocked && surface.CommittedInstanceIndex() == outer.CommittedInstanceIndex()) code |= 1u << 25;
+    }
+    Output[id.xy] = float2(gap, asfloat(code));
+    return;
+  }
   ray.Origin = CameraWorld;
   ray.Direction = direction;
   ray.TMin = 0.0;
