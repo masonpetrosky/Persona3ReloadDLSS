@@ -5,6 +5,14 @@ ReShade add-on, free and open source (MIT), built like [EldenRingDLSS](https://g
 
 ## 0.1.2 Enhanced beta 1, December 2026
 
+Released as a [GitHub prerelease](https://github.com/masonpetrosky/Persona3ReloadDLSS/releases/tag/v0.1.2-beta.1)
+and a separate [optional Nexus file](https://www.nexusmods.com/persona3reload/mods/109?tab=files)
+(file 277). The GitHub latest release and Nexus primary download remain 0.1.1. The HUD fix remains
+available separately. Both sites received `Persona3ReloadEnhanced-0.1.2-beta.1.zip` from
+`tools/package.ps1 -EnhancedBeta 1`, 53,469,340 bytes. The GitHub download and local file matched
+SHA-256 `a7e2031733f833b2a99323e8a82bf1006618e32248062d35fb395e0edeb4d44e`.
+Use the tagged source for a beta report. Keep the original-lighting benchmarks separate.
+
 This section supersedes the experiments below for the packaged builds. The Enhanced ZIP uses
 Quality, Reflex, shadows, AO at 0.35 character share and Ray Reconstruction (RR). Standalone
 archives preserve their defaults. FPS can go above 120 with a user cap. The HUD fix remains
