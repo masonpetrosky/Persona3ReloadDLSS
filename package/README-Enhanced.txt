@@ -1,11 +1,16 @@
 Persona 3 Reload Enhanced @VERSION@
-Shadows and ambient occlusion | Private test build
+Ray-traced shadows and ambient occlusion | @CHANNEL@
 
 This archive combines Persona 3 Reload DLSS, the HUD fix and NVIDIA's DLSS
 310.9.16 release runtimes. It starts in Quality with ray-traced shadows,
 ray-traced ambient occlusion (AO), Ray Reconstruction and Reflex enabled.
 The character AO setting is 0.35. The game keeps control of its existing
 reflections. The add-on adds no global illumination or ray-traced glass.
+
+This is an opt-in build for the Steam version. Testing focused on Paulownia
+Mall at 4K HDR on one RTX 5070 Ti. Combat, cutscenes, long sessions and
+lower-memory GPUs still need broader testing. For the stable 0.1.1 files,
+visit https://github.com/masonpetrosky/Persona3ReloadDLSS/releases/tag/v0.1.1
 
 Before installing
 1. Close the game. Open the installation folder from Steam using Manage >
@@ -17,9 +22,10 @@ Before installing
 3. Copy the P3R folder in this ZIP into the game folder. Allow the two
    P3R folders to merge. The game needs an NVIDIA RTX card and a current
    driver. Keep the NVIDIA DLLs together in the Persona3ReloadDLSS folder.
-4. To preserve a custom INI, copy its other settings into the new one.
-   The enhanced choices are Mode=1, RayTracedShadows=1, RayTracedAO=1
-   and RayReconstruction=1. Standalone downloads use different defaults.
+4. Upgrading from 0.1.1? Use the included Persona3ReloadDLSS.ini first.
+   An old INI can leave the new effects off. Copy your preferred frame cap
+   and other custom settings back after testing. Do not install the separate
+   DLSS or HUD fix packages over this one.
 
 Display and performance
 * For HDR, enable Windows HDR and install RenoDX UE Extended separately.
@@ -40,11 +46,17 @@ Display and performance
   Its default is F in the bundled SDK. Performance (50%) reduces GPU load.
 * AO checks material visibility on every surface to avoid false shadows from
   hidden mesh layers. Switching AO off returns the material setting to the game.
-* Check ReShade.log for [P3RDLSS], a created feature showing Ray Reconstruction
-  and frames with zero failures. On unsupported views the game can use TAA.
+* Check ReShade.log for [P3RDLSS], a created feature showing "RR" and
+  frames with zero failures. On unsupported views the game can use TAA.
+* To report a problem, include your GPU, driver, resolution, HDR and DLSS
+  settings, location and steps to reproduce. Share relevant log lines with
+  personal paths removed. No saves are needed.
+  https://github.com/masonpetrosky/Persona3ReloadDLSS/issues
 
 Removal
-With the game closed, remove the two Persona .addon64 files, the matching
-folders and Persona3ReloadDLSS.ini or restore the files you backed up.
+Close the game. In P3R\Binaries\Win64 remove Persona3ReloadDLSS.addon64,
+Persona3ReloadHudFix.addon64, their two matching folders, Persona3ReloadDLSS.ini
+and Persona3ReloadHudFix.ini if present. Restore your backup or reinstall
+the 0.1.1 files. Remove the beta folders first to avoid leaving extra DLLs.
 Keep shared ReShade and RenoDX files if other mods use them. Leave saves alone.
 The individual manuals and license notices are in the two add-on folders.

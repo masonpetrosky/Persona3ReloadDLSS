@@ -6,17 +6,18 @@ Ultra Performance) through the engine's own temporal upsampling path. It also ad
 game's 120 FPS limit. A second, separate add-on fixes a HUD glitch that RenoDX's HDR shows over the minimap. Free and
 open source (MIT).
 
-Download: the ready-to-use zips are on the [Releases](https://github.com/masonpetrosky/Persona3ReloadDLSS/releases)
-page and on [Nexus Mods](https://www.nexusmods.com/persona3reload/mods/109); each one's README.txt says how to
-install it. Developed and tested on one machine (RTX 5070 Ti, 4K, HDR with
-RenoDX, Steam build 22672075, ReShade 6.9.1). The reverse engineering behind it is in [docs/recon.md](docs/recon.md),
-the plan and its results in [docs/plan.md](docs/plan.md), the versions in [CHANGELOG.md](CHANGELOG.md).
+## Choose a download
 
-### Enhanced 0.1.2 candidate
+- [Enhanced 0.1.2 beta 1](https://github.com/masonpetrosky/Persona3ReloadDLSS/releases/tag/v0.1.2-beta.1)
+  includes both add-ons. It starts in DLSS Quality with Reflex, ray-traced shadows, ambient occlusion
+  and Ray Reconstruction enabled. The game keeps its existing reflections. Use the included INI first.
+- [Stable 0.1.1](https://github.com/masonpetrosky/Persona3ReloadDLSS/releases/tag/v0.1.1) offers DLSS
+  and the HUD fix as separate downloads with the original lighting. Install one version at a time.
 
-The local Enhanced build pairs DLSS Quality and Reflex with the HUD fix, ray-traced shadows, AO
-and Ray Reconstruction. The standalone ZIPs keep their original lighting defaults. Only the development
-build exposes experimental lighting. Existing game reflections remain under Unreal's control.
+The [Nexus Mods page](https://www.nexusmods.com/persona3reload/mods/109) also hosts downloads.
+The beta was tested at Paulownia Mall on Steam build 22672075 with one RTX 5070 Ti, 4K HDR and
+ReShade 6.9.1. Combat, cutscenes, long sessions and GPUs with less VRAM need more coverage.
+See the [test results](docs/plan.md), [technical notes](docs/recon.md) and [changelog](CHANGELOG.md).
 
 ## How it works
 
@@ -60,13 +61,20 @@ Try Quality with the default texture upgrades. The [DLSS manual](package/README-
 Use Visual Studio with the C++ x64 tools, CMake and Ninja. Run `./build.ps1` in PowerShell.
 The first run fetches NVIDIA DLSS 310.9.16, NVAPI and pinned header dependencies for the HDR
 material lookup. `./tools/package.ps1` builds three ZIPs under `dist`, two standalone packages
-and `Persona3ReloadEnhanced-<version>.zip`. The release build has no capture keys.
+and `Persona3ReloadEnhanced-<version>.zip`. To package this public beta, run
+`./tools/package.ps1 -EnhancedBeta 1`. Only the Enhanced archive gets the beta suffix.
+The release build has no capture keys.
 For diagnostics build with `-Developer` and follow [the test notes](docs/plan.md).
 
 ## Installing
 
-From a release zip: extract it into the game's folder (Steam: Manage, Browse local files) so that its `P3R` folder
-merges with the game's; the README.txt it puts in `P3R\Binaries\Win64\Persona3ReloadDLSS` has the details.
+Close the game and back up the two Persona add-ons, their folders and INIs under
+`P3R\Binaries\Win64`. In Steam choose **Manage → Browse local files**. Merge the ZIP's
+`P3R` folder into the game folder. For Enhanced, use the supplied INI to enable the new effects.
+Add your custom frame cap or other preferences afterward. See `START HERE.txt` inside the ZIP.
+
+To roll back, remove the beta files and both add-on folders before restoring your backup or
+reinstalling 0.1.1. Shared ReShade, RenoDX and saves can stay in place.
 
 From the build, with the game closed: `tools\deploy.ps1` copies `Persona3ReloadDLSS.addon64`, the default
 `Persona3ReloadDLSS.ini` (`package\`, only when there is none) and NVIDIA's `nvngx_dlss.dll` and `nvngx_dlssd.dll`
@@ -79,7 +87,10 @@ anything it replaces to a backup folder; `-Dev` installs NVIDIA's developer DLL 
 `Persona3ReloadDLSS.ini` next to the add-on; the ReShade overlay (Add-ons tab) has the same settings and shows
 what the add-on is doing. The add-on logs to `ReShade.log`, prefixed `[P3RDLSS]`.
 
-| Key | Default | |
+Enhanced changes four defaults to 1, namely `Mode`, `RayTracedShadows`, `RayTracedAO` and
+`RayReconstruction`. The frame cap remains the game's until you set one.
+
+| Key | Standalone default | Effect |
 | --- | --- | --- |
 | `Enabled` | 1 | DLSS in place of the game's TAA |
 | `Mode` | 0 | 0 DLAA (100%), 1 Quality (67%), 2 Balanced (58%), 3 Performance (50%), 4 Ultra Performance (33%): the render scale while DLSS runs (`r.ScreenPercentage`, on the upsampling path); DLSS upscales to the output |

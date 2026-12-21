@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.1.2 release candidate
+## 0.1.2 Enhanced beta 1 (2026-12-21)
+
+The Enhanced ZIP is an opt-in test for the Steam version. The two 0.1.1 downloads remain stable.
+Back up the previous files and use the beta INI to enable the new lighting.
 
 - Added an Enhanced package with both add-ons, DLSS Quality, Reflex, ray-traced shadows, ambient occlusion and Ray Reconstruction. Standalone archives keep the original lighting defaults.
 - Fixed false contours on faces and clothing. Ray-traced AO now respects material visibility before toon shading. Turning AO off restores the game's material setting.

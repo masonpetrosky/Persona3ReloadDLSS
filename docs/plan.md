@@ -3,7 +3,7 @@
 Goal: NVIDIA DLSS in place of Persona 3 Reload's TAA, first as DLAA at native resolution, then as upscaling. A
 ReShade add-on, free and open source (MIT), built like [EldenRingDLSS](https://github.com/masonpetrosky/EldenRingDLSS).
 
-## 0.1.2 candidate, December 2026
+## 0.1.2 Enhanced beta 1, December 2026
 
 This section supersedes the experiments below for the packaged builds. The Enhanced ZIP uses
 Quality, Reflex, shadows, AO at 0.35 character share and Ray Reconstruction (RR). Standalone

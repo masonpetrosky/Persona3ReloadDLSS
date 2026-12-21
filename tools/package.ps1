@@ -2,7 +2,7 @@
 # same Release binaries. The enhanced profile explicitly opts into RT. Standalone
 # upgrades keep the old DLAA defaults. ReShade and RenoDX are separate downloads.
 [CmdletBinding()]
-param()
+param([ValidateRange(0, 999)][int]$EnhancedBeta = 0)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $version = [regex]::Match((Get-Content (Join-Path $root 'CMakeLists.txt') -Raw),
@@ -81,6 +81,7 @@ try {
   foreach ($name in $addons + 'Persona3ReloadEnhanced') {
     $enhanced = $name -eq 'Persona3ReloadEnhanced'
     $folder = Join-Path $stage $name
+    $archiveVersion = $version
     $win64 = Join-Path $folder 'P3R\Binaries\Win64'
     New-Item -ItemType Directory -Path $win64 -Force | Out-Null
     foreach ($id in $addons) {
@@ -88,13 +89,18 @@ try {
     }
     if ($enhanced) {
       $manual = Get-Content -LiteralPath (Join-Path $package 'README-Enhanced.txt') -Raw
-      Write-PackageText (Join-Path $folder 'START HERE.txt') $manual
+      $channel = 'Private test build'
+      if ($EnhancedBeta) {
+        $archiveVersion = "$version-beta.$EnhancedBeta"
+        $channel = "Public beta $EnhancedBeta"
+      }
+      Write-PackageText (Join-Path $folder 'START HERE.txt') ($manual.Replace('@CHANNEL@', $channel))
     }
-    $zip = Join-Path $stage "$name-$version.zip"
+    $zip = Join-Path $stage "$name-$archiveVersion.zip"
     [IO.Compression.ZipFile]::CreateFromDirectory($folder, $zip)
-    $dest = Join-Path $dist "$name-$version.zip"
+    $dest = Join-Path $dist "$name-$archiveVersion.zip"
     [IO.File]::Move($zip, $dest, $true)
-    "$name-$version.zip  $((Get-FileHash -LiteralPath $dest).Hash)"
+    "$name-$archiveVersion.zip  $((Get-FileHash -LiteralPath $dest).Hash)"
   }
 } finally {
   # Only the private staging directory created above, never an existing release folder.

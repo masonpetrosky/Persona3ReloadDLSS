@@ -19,7 +19,8 @@ Installing
    Persona3ReloadDLSS.addon64, Persona3ReloadDLSS.ini and the Persona3ReloadDLSS folder (NVIDIA's nvngx_dlss.dll and
    nvngx_dlssd.dll, this file and the licenses), next to ReShade's dxgi.dll.
 
-Updating: extract the new zip the same way; skip Persona3ReloadDLSS.ini if you want to keep your settings.
+When updating the standalone version you can keep Persona3ReloadDLSS.ini. To try the Enhanced beta,
+back up the old file and use the included INI first. See START HERE.txt in the Enhanced archive.
 
 Using it
 --------
@@ -90,6 +91,6 @@ library, and nvngx_dlss.dll and nvngx_dlssd.dll are NVIDIA's DLSS and DLSS Ray R
 NVIDIA's RTX SDKs license (licenses\NVIDIA-RTX-SDKs-LICENSE.txt). The add-on also contains NVIDIA's NVAPI library (licenses\NVAPI-LICENSE.txt)
 and code from ReShade (licenses\ReShade-LICENSE.md), and uses Dear ImGui's headers (licenses\ImGui-LICENSE.txt).
 The HDR material lookup includes code from RenoDX, gtl and Abseil. See licenses\MaterialNotices.txt.
-Not
-affiliated with or endorsed by ATLUS, SEGA or NVIDIA. Persona is a trademark of ATLUS; NVIDIA, DLSS and Reflex are
-trademarks of NVIDIA Corporation.
+This software contains source code provided by NVIDIA Corporation.
+The project is independent of ATLUS, SEGA and NVIDIA. Persona is a trademark of ATLUS.
+NVIDIA, DLSS and Reflex are trademarks of NVIDIA Corporation.
