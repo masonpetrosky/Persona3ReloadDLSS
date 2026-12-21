@@ -28,6 +28,12 @@ At eight samples 98.4% still did. Checking materials brought that last figure to
 Two-sided tracing alone made no meaningful difference. See `src/pt_primary.hlsl` for the
 geometry measurement. It never participates in the production image.
 
+Excluding the entire 106×135 head crop from the eight-ray pair left 92,982 and 109,259
+layered pixels in two poses. The fully blocked fraction outside that crop fell from
+98.45% to 0.64%. Median separation was 4.2–4.4 mm. The checker groups covered samples
+by instance within each frame, since IDs change between frames. Check every substantial
+mesh separately. A good aggregate can hide a failed face or a piece of clothing.
+
 Select the material-aware permutation before requesting AO. Restore the game's setting
 after releasing AO or unloading the add-on. A missing switch leaves AO with the game.
 Keep the toon range conversion and exact restoration. The two issues have separate causes.

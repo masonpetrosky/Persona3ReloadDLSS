@@ -35,6 +35,24 @@ def read_maps(root, row):
     return raw, fixed, restored, flags, shell
 
 
+def check_mesh_visibility(instances, visibility, materials, area):
+    """Catch a single broken layer even when a much larger working mesh hides it in the mean."""
+    # Keep similar geometry coverage across 4K, Quality and Performance. Ignore tiny slivers.
+    minimum = max(100, round(500 * area / (3840 * 2160)))
+    ids, counts = np.unique(instances, return_counts=True)
+    visible = ids[counts > minimum]
+    require(len(visible) >= 2, "need multiple visible meshes")
+    for index in visible:
+        values = visibility[instances == index]
+        mean, zeros = values.mean(), (values == 0).mean()
+        evidence = f"mesh {index} n={values.size} visibility={mean:.4f} zero={zeros:.1%}"
+        if materials:
+            require(0.20 < mean < 0.98 and zeros < 0.75, f"AO missing or collapsed on {evidence}")
+        else:
+            require(mean < 0.15 and zeros > 0.80, f"opaque control failed on {evidence}")
+    return len(visible)
+
+
 def check(root, row, control=False):
     raw, fixed, restored, flags, shell = read_maps(root, row)
     require(row["aofix_ran"] and row["rr"], "expected active AO and RR")
@@ -58,13 +76,12 @@ def check(root, row, control=False):
     paired = (flags == 129) & front & same & (gap > 0) & (surface != outer)
     require(paired.sum() >= 1000, "too little paired geometry in this view")
     instances = bits[paired] & 4095
-    _, counts = np.unique(instances, return_counts=True)
-    require((counts > 500).sum() >= 2, "need multiple visible meshes")
+    meshes = check_mesh_visibility(instances, vis[paired], row["ao_materials"], vis.size)
     exposed = (flags == 193) & (gap == 0) & ((bits & 4095) > 0)
     require(exposed.sum() >= 1000, "no static control")
     mean, zeros = vis[paired].mean(), (vis[paired] == 0).mean()
     baseline = vis[exposed].mean()
-    print(f"{row['frame']} {row['render']} materials={row['ao_materials']} paired={instances.size} "
+    print(f"{row['frame']} {row['render']} materials={row['ao_materials']} meshes={meshes} paired={instances.size} "
           f"visibility={mean:.4f} zero={zeros:.1%} static={baseline:.4f} restored={vis.size}")
     require(0.55 < baseline < 0.99, "static AO absent or implausible")
     if row["ao_materials"]:
